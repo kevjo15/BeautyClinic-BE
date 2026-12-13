@@ -1,3 +1,4 @@
+using Application_Layer.Common;
 using Domain_Layer.Models;
 using System;
 using System.Threading.Tasks;
@@ -11,7 +12,8 @@ namespace Application_Layer.Interfaces
             string title,
             string message,
             NotificationType type,
-            Guid bookingId
+            Guid bookingId,
+            NotificationDeliveryScope deliveryScope
         );
     }
 }

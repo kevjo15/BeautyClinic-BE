@@ -14,6 +14,8 @@ namespace Application_Layer.Commands.ServiceCommands.UploadServiceImage
             RuleFor(x => x.File.Content).MustBeValidImageSize();
             RuleFor(x => x.File.FileName).MustBeValidImageFileName();
             RuleFor(x => x.File.ContentType).MustBeValidImageContentType();
+            RuleFor(x => x.File).MustHaveValidImageSignature()
+                .When(x => x.File is { Content.Length: > 0 });
         }
     }
 }

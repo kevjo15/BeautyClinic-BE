@@ -1,4 +1,5 @@
 using Application_Layer.Interfaces;
+using Application_Layer.Common;
 using Domain_Layer.Common;
 using MediatR;
 using Microsoft.Extensions.Logging;
@@ -36,7 +37,13 @@ namespace Application_Layer.Commands.UserCommands.Avatar.DeleteMyAvatar
 
             try
             {
-                await _fileService.DeleteAsync(user.AvatarUrl, cancellationToken);
+                if (!OwnedFilePathPolicy.IsExternalUrl(user.AvatarUrl))
+                {
+                    await _fileService.DeleteUserAvatarAsync(
+                        new UserAvatarOwner(request.UserId),
+                        user.AvatarUrl,
+                        cancellationToken);
+                }
             }
             catch (Exception ex)
             {

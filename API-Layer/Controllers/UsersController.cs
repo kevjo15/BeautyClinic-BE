@@ -1,5 +1,4 @@
 using Application_Layer.Queries.UserQueries.GetEmployees;
-using Application_Layer.Queries.UserQueries.GetUserById;
 using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -17,26 +16,14 @@ public class UsersController : BaseApiController
         _mediator = mediator;
     }
 
-    [Authorize(Roles = "Admin")]
-    [HttpGet("{id}")]
-    public async Task<IActionResult> GetUserById(string id)
-    {
-        var user = await _mediator.Send(new GetUserByIdQuery(id));
-        return user is null ? NotFound($"User with ID {id} was not found.") : Ok(user);
-    }
-
-    [Authorize(Roles = "Admin")]
-    [HttpGet("admin-only")]
-    public IActionResult AdminOnly()
-    {
-        return Ok("This is an Admin-only area.");
-    }
-
     [Authorize]
     [HttpGet("employees")]
-    public async Task<IActionResult> GetEmployees()
+    public async Task<IActionResult> GetEmployees([FromQuery] Guid? serviceId = null)
     {
-        var employees = await _mediator.Send(new GetEmployeesQuery());
+        var employees = await _mediator.Send(new GetEmployeesQuery
+        {
+            EligibleForServiceId = serviceId
+        });
         return Ok(employees);
     }
 }

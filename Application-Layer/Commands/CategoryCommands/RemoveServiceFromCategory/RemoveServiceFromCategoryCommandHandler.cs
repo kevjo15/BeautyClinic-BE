@@ -8,15 +8,21 @@ namespace Application_Layer.Commands.CategoryCommands.RemoveServiceFromCategory
     {
         private readonly IServiceRepository _serviceRepository;
         private readonly ICategoryRepository _categoryRepository;
+        private readonly ICatalogAuthorizationService _authorization;
 
-        public RemoveServiceFromCategoryCommandHandler(IServiceRepository serviceRepository, ICategoryRepository categoryRepository)
+        public RemoveServiceFromCategoryCommandHandler(
+            IServiceRepository serviceRepository,
+            ICategoryRepository categoryRepository,
+            ICatalogAuthorizationService authorization)
         {
             _serviceRepository = serviceRepository;
             _categoryRepository = categoryRepository;
+            _authorization = authorization;
         }
 
         public async Task<OperationResult> Handle(RemoveServiceFromCategoryCommand request, CancellationToken cancellationToken)
         {
+            _authorization.EnsureCanManageCatalog();
             var category = await _categoryRepository.GetByIdAsync(request.CategoryId);
             if (category == null)
             {

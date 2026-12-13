@@ -32,7 +32,10 @@ namespace Application_Layer.Queries.UserQueries.GetMyProfile
             var dto = _mapper.ToUserProfileDto(user);
             dto.AvatarUrl = string.IsNullOrWhiteSpace(user.AvatarUrl)
                 ? null
-                : await _imageUrlResolver.ResolveAsync(user.AvatarUrl, cancellationToken);
+                : await _imageUrlResolver.ResolveUserAvatarAsync(
+                    user.Id,
+                    user.AvatarUrl,
+                    cancellationToken);
             return dto;
         }
     }

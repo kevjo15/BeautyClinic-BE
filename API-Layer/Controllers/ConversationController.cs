@@ -1,4 +1,3 @@
-using Application_Layer.Commands.ConversationCommands.CreateConversation;
 using Application_Layer.Commands.ConversationCommands.MarkConversationAsRead;
 using Application_Layer.Commands.MessageCommands.SendMessage;
 using Application_Layer.DTOs;
@@ -9,27 +8,46 @@ using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using API_Layer.Hubs;
+using Application_Layer.Interfaces;
+using Domain_Layer.Models.SaaS;
 using Microsoft.AspNetCore.SignalR;
 
 namespace API_Layer.Controllers
 {
     [ApiController]
+    [Authorize]
     [Route("api/conversations")]
     public class ConversationController : BaseApiController
     {
         private readonly IMediator _mediator;
         private readonly IHubContext<ChatHub> _chatHub;
+        private readonly IBusinessScopeAccessor _scope;
+        private readonly IConversationRepository _conversations;
 
-        public ConversationController(IMediator mediator, IHubContext<ChatHub> chatHub)
+        public ConversationController(IMediator mediator, IHubContext<ChatHub> chatHub, IBusinessScopeAccessor scope, IConversationRepository conversations)
         {
             _mediator = mediator;
             _chatHub = chatHub;
+            _scope = scope;
+            _conversations = conversations;
         }
+
+        private bool CanReadAllConversations => User.IsInRole("Admin") &&
+            _scope.Current.UserId == CurrentUserId &&
+            (_scope.Current.TenantRole is TenantMembershipRole.Owner or TenantMembershipRole.Administrator ||
+             _scope.Current.OrganizationRole == OrganizationMembershipRole.Administrator);
 
         [HttpGet]
         public async Task<IActionResult> GetAllConversations()
         {
-            var query = new GetAllConversationsQuery();
+            if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
+
+            var query = new GetAllConversationsQuery
+            {
+                UserId = userId,
+                CanViewAll = CanReadAllConversations
+            };
+
             var result = await _mediator.Send(query);
             return Ok(result);
         }
@@ -37,41 +55,54 @@ namespace API_Layer.Controllers
         [HttpGet("{conversationId}")]
         public async Task<IActionResult> GetConversationById(Guid conversationId)
         {
-            var query = new GetConversationByIdQuery { ConversationId = conversationId };
-            var result = await _mediator.Send(query);
-            
-            if (result == null)
-            {
-                return NotFound("Conversation not found");
-            }
-            return Ok(result);
-        }
+            if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
 
-        [HttpPost]
-        public async Task<IActionResult> CreateConversation([FromBody] CreateConversationCommand command)
-        {
-            var result = await _mediator.Send(command);
-            return CreatedAtAction(nameof(GetConversationById), new { conversationId = result.Id }, result);
+            var query = new GetConversationByIdQuery
+            {
+                ConversationId = conversationId,
+                UserId = userId,
+                CanViewAll = CanReadAllConversations
+            };
+
+            var result = await _mediator.Send(query);
+            return HandleResult(result, data => Ok(data));
         }
 
         [HttpGet("{conversationId}/messages")]
         public async Task<IActionResult> GetMessagesForConversation(Guid conversationId)
         {
-            var query = new GetMessagesForConversationQuery { ConversationId = conversationId };
+            if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
+
+            var query = new GetMessagesForConversationQuery
+            {
+                ConversationId = conversationId,
+                UserId = userId,
+                CanViewAll = CanReadAllConversations
+            };
+
             var result = await _mediator.Send(query);
-            return Ok(result);
+            return HandleResult(result, data => Ok(data));
         }
 
         [HttpPost("{conversationId}/messages")]
         public async Task<IActionResult> SendMessage(Guid conversationId, [FromBody] SendMessageDTO messageDto)
         {
-            var command = new SendMessageCommand { MessageDto = messageDto };
+            if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
+
+            var command = new SendMessageCommand
+            {
+                MessageDto = messageDto,
+                UserId = userId
+            };
+
             command.MessageDto.ConversationId = conversationId;
+            command.MessageDto.SenderId = Guid.Empty;
+            command.MessageDto.SentAt = default;
+
             var result = await _mediator.Send(command);
-            return Ok(result);
+            return HandleResult(result, messageResult => Ok(messageResult.MessageId));
         }
 
-        [Authorize]
         [HttpPatch("{conversationId}/read")]
         public async Task<IActionResult> MarkConversationAsRead(Guid conversationId)
         {
@@ -85,12 +116,15 @@ namespace API_Layer.Controllers
 
             var result = await _mediator.Send(command);
             if (!result.Successful)
-                return BadRequest(result.Error);
+                return HandleResult(result);
 
             var markedMessages = result.Data ?? [];
             if (markedMessages.Count > 0)
             {
-                await _chatHub.Clients.Group(conversationId.ToString()).SendAsync("ConversationReadBatch", new
+                var conversation = await _conversations.GetByIdAsync(conversationId);
+                var groups = conversation?.ParticipantIds.Distinct().Select(id =>
+                    BusinessScopeSignalRGroupNames.ConversationParticipant(_scope.Current, conversationId, id.ToString())).ToArray() ?? [];
+                if (groups.Length > 0) await _chatHub.Clients.Groups(groups).SendAsync("ConversationReadBatch", new
                 {
                     MessageIds = markedMessages.Select(msg => msg.MessageId),
                     ReadAt = markedMessages.Max(msg => msg.ReadAt),

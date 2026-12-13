@@ -1,6 +1,8 @@
+using Application_Layer.Common;
 using Application_Layer.DTOs;
 using Application_Layer.Interfaces;
 using Domain_Layer.Models;
+using Domain_Layer.Models.SaaS;
 using MediatR;
 
 namespace Application_Layer.Queries.BookingQueries.GetBookingsReport
@@ -8,14 +10,38 @@ namespace Application_Layer.Queries.BookingQueries.GetBookingsReport
     public class GetBookingsReportQueryHandler : IRequestHandler<GetBookingsReportQuery, BookingsReportDTO>
     {
         private readonly IBookingRepository _bookingRepository;
+        private readonly IBookingAuthorizationService _authorization;
+        private readonly IAuditEventWriter _audit;
 
-        public GetBookingsReportQueryHandler(IBookingRepository bookingRepository)
+        public GetBookingsReportQueryHandler(
+            IBookingRepository bookingRepository,
+            IBookingAuthorizationService authorization,
+            IAuditEventWriter audit)
         {
             _bookingRepository = bookingRepository;
+            _authorization = authorization;
+            _audit = audit;
         }
 
         public async Task<BookingsReportDTO> Handle(GetBookingsReportQuery request, CancellationToken cancellationToken)
         {
+            var action = request.ForExport ? AuditActions.ReportExported : AuditActions.ReportGenerated;
+            var targetId = $"{request.From:yyyy-MM-dd}..{request.To:yyyy-MM-dd}";
+            try
+            {
+                _authorization.EnsureCanManageBookings();
+            }
+            catch (BusinessAccessDeniedException)
+            {
+                await _audit.AppendBestEffortAsync(new AuditEventDraft(
+                    action,
+                    AuditTargetTypes.BookingsReport,
+                    targetId,
+                    AuditOutcome.Denied,
+                    IncludeLocation: true), cancellationToken);
+                throw;
+            }
+
             var from = request.From.Date;
             var toExclusive = request.To.Date.AddDays(1);
 
@@ -29,7 +55,9 @@ namespace Application_Layer.Queries.BookingQueries.GetBookingsReport
                     StartTime = b.StartTime,
                     ServiceName = b.Service?.Name ?? "Okänd behandling",
                     Price = b.Service?.Price ?? 0m,
-                    CustomerName = FormatName(b.User?.FirstName, b.User?.LastName),
+                    CustomerName = b.CustomerRecord is { } customer
+                        ? FormatName(customer.FirstName, customer.LastName)
+                        : FormatName(b.User?.FirstName, b.User?.LastName),
                     EmployeeName = FormatName(b.Employee?.FirstName, b.Employee?.LastName),
                     IsCancelled = b.Status == BookingStatus.Cancelled,
                     IsNoShow = b.Status == BookingStatus.NoShow,
@@ -52,7 +80,7 @@ namespace Application_Layer.Queries.BookingQueries.GetBookingsReport
                 .OrderByDescending(l => l.Revenue)
                 .ToList();
 
-            return new BookingsReportDTO
+            var report = new BookingsReportDTO
             {
                 From = from,
                 To = request.To.Date,
@@ -67,6 +95,26 @@ namespace Application_Layer.Queries.BookingQueries.GetBookingsReport
                 PerService = perService,
                 Rows = rows,
             };
+
+            var draft = new AuditEventDraft(
+                action,
+                AuditTargetTypes.BookingsReport,
+                targetId,
+                AuditOutcome.Success,
+                AuditMetadata.Report(from, request.To.Date, rows.Count),
+                IncludeLocation: true);
+
+            if (request.ForExport)
+            {
+                // Export är obligatorisk-gated: kan raden inte skrivas serveras ingen fil.
+                await _audit.AppendRequiredAsync(draft, cancellationToken);
+            }
+            else
+            {
+                await _audit.AppendBestEffortAsync(draft, cancellationToken);
+            }
+
+            return report;
         }
 
         private static string FormatName(string? firstName, string? lastName)

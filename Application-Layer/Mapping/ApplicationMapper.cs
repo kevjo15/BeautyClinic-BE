@@ -19,16 +19,25 @@ namespace Application_Layer.Mapping
         public BookingDTO ToBookingDto(BookingModel b) => new()
         {
             Id = b.Id,
+            LocationId = b.LocationId,
+            LocationName = b.LocationName,
+            LocationSlug = b.LocationSlug,
             UserId = b.UserId,
+            CustomerRecordId = b.CustomerRecordId,
             ServiceId = b.ServiceId,
             StartTime = b.StartTime,
             EndTime = b.EndTime,
             EmployeeId = b.EmployeeId,
             ConversationId = b.ConversationId,
-            CustomerName = FullName(b.User),
+            CustomerName = b.CustomerRecord is null
+                ? FullName(b.User)
+                : $"{b.CustomerRecord.FirstName} {b.CustomerRecord.LastName}".Trim(),
+            CustomerEmail = b.CustomerRecord?.Email ?? b.User?.Email,
+            CustomerPhoneNumber = b.CustomerRecord?.PhoneNumber ?? b.User?.PhoneNumber,
             EmployeeName = FullName(b.Employee),
             ServiceName = b.Service?.Name,
             Status = b.Status.ToString(),
+            Source = b.Source.ToString(),
             HasSavedCard = !string.IsNullOrWhiteSpace(b.StripePaymentMethodId),
             CardBrand = b.CardBrand,
             CardLast4 = b.CardLast4,
@@ -41,8 +50,15 @@ namespace Application_Layer.Mapping
         public partial List<BookingDTO> ToBookingDtoList(List<BookingModel> bookings);
 
         [MapperIgnoreTarget(nameof(BookingModel.Id))]
+        [MapperIgnoreTarget(nameof(BookingModel.TenantId))]
+        [MapperIgnoreTarget(nameof(BookingModel.OrganizationId))]
+        [MapperIgnoreTarget(nameof(BookingModel.LocationId))]
+        [MapperIgnoreTarget(nameof(BookingModel.LocationName))]
+        [MapperIgnoreTarget(nameof(BookingModel.LocationSlug))]
         [MapperIgnoreTarget(nameof(BookingModel.ConversationId))]
+        [MapperIgnoreTarget(nameof(BookingModel.CustomerRecordId))]
         [MapperIgnoreTarget(nameof(BookingModel.Status))]
+        [MapperIgnoreTarget(nameof(BookingModel.Source))]
         [MapperIgnoreTarget(nameof(BookingModel.ReminderSentAt))]
         [MapperIgnoreTarget(nameof(BookingModel.StripePaymentMethodId))]
         [MapperIgnoreTarget(nameof(BookingModel.CardBrand))]
@@ -52,14 +68,22 @@ namespace Application_Layer.Mapping
         [MapperIgnoreTarget(nameof(BookingModel.AmountPaid))]
         [MapperIgnoreTarget(nameof(BookingModel.StripePaymentIntentId))]
         [MapperIgnoreTarget(nameof(BookingModel.User))]
+        [MapperIgnoreTarget(nameof(BookingModel.CustomerRecord))]
         [MapperIgnoreTarget(nameof(BookingModel.Employee))]
         [MapperIgnoreTarget(nameof(BookingModel.Service))]
         public partial BookingModel ToBookingModel(CreateBookingDTO dto);
 
         [MapperIgnoreTarget(nameof(BookingModel.Id))]
+        [MapperIgnoreTarget(nameof(BookingModel.TenantId))]
+        [MapperIgnoreTarget(nameof(BookingModel.OrganizationId))]
+        [MapperIgnoreTarget(nameof(BookingModel.LocationId))]
+        [MapperIgnoreTarget(nameof(BookingModel.LocationName))]
+        [MapperIgnoreTarget(nameof(BookingModel.LocationSlug))]
         [MapperIgnoreTarget(nameof(BookingModel.UserId))]
         [MapperIgnoreTarget(nameof(BookingModel.ConversationId))]
+        [MapperIgnoreTarget(nameof(BookingModel.CustomerRecordId))]
         [MapperIgnoreTarget(nameof(BookingModel.Status))]
+        [MapperIgnoreTarget(nameof(BookingModel.Source))]
         [MapperIgnoreTarget(nameof(BookingModel.ReminderSentAt))]
         [MapperIgnoreTarget(nameof(BookingModel.StripePaymentMethodId))]
         [MapperIgnoreTarget(nameof(BookingModel.CardBrand))]
@@ -69,6 +93,7 @@ namespace Application_Layer.Mapping
         [MapperIgnoreTarget(nameof(BookingModel.AmountPaid))]
         [MapperIgnoreTarget(nameof(BookingModel.StripePaymentIntentId))]
         [MapperIgnoreTarget(nameof(BookingModel.User))]
+        [MapperIgnoreTarget(nameof(BookingModel.CustomerRecord))]
         [MapperIgnoreTarget(nameof(BookingModel.Employee))]
         [MapperIgnoreTarget(nameof(BookingModel.Service))]
         public partial void UpdateBookingModel(UpdateBookingDTO dto, BookingModel target);
@@ -92,12 +117,16 @@ namespace Application_Layer.Mapping
         // SAS-URL lagras (bryter mot "aldrig lagrad SAS"). Bilden ändras enbart
         // via POST /api/services/{id}/image, som lagrar blob-path.
         [MapperIgnoreTarget(nameof(ServiceModel.Id))]
+        [MapperIgnoreTarget(nameof(ServiceModel.TenantId))]
+        [MapperIgnoreTarget(nameof(ServiceModel.OrganizationId))]
         [MapperIgnoreTarget(nameof(ServiceModel.ImageUrl))]
         [MapperIgnoreTarget(nameof(ServiceModel.CategoryId))]
         [MapperIgnoreTarget(nameof(ServiceModel.Category))]
         public partial ServiceModel ToServiceModel(ServiceDTO dto);
 
         [MapperIgnoreTarget(nameof(ServiceModel.Id))]
+        [MapperIgnoreTarget(nameof(ServiceModel.TenantId))]
+        [MapperIgnoreTarget(nameof(ServiceModel.OrganizationId))]
         [MapperIgnoreTarget(nameof(ServiceModel.ImageUrl))]
         [MapperIgnoreTarget(nameof(ServiceModel.CategoryId))]
         [MapperIgnoreTarget(nameof(ServiceModel.Category))]
@@ -115,6 +144,7 @@ namespace Application_Layer.Mapping
         [MapperIgnoreTarget(nameof(UserModel.IsDeleted))]
         [MapperIgnoreTarget(nameof(UserModel.AvatarUrl))]
         [MapperIgnoreTarget(nameof(UserModel.EmailConfirmed))]
+        [MapperIgnoreTarget(nameof(UserModel.StripeCustomerId))]
         public partial UserModel ToUserModel(RegisterUserDTO dto);
 
         /// <summary>UserId speglar Id; Role/AvatarUrl sätts av anroparen.</summary>
@@ -128,7 +158,6 @@ namespace Application_Layer.Mapping
             AvatarUrl = u.AvatarUrl,
         };
 
-        public partial GetUserByIdResponseDTO ToUserByIdResponseDto(UserModel user);
         public partial UserNameDTO ToUserNameDto(UserModel user);
         public partial UpdateUserProfileDTO ToUpdateUserProfileDto(UserModel user);
 
@@ -138,6 +167,7 @@ namespace Application_Layer.Mapping
         [MapperIgnoreTarget(nameof(UserModel.IsDeleted))]
         [MapperIgnoreTarget(nameof(UserModel.AvatarUrl))]
         [MapperIgnoreTarget(nameof(UserModel.EmailConfirmed))]
+        [MapperIgnoreTarget(nameof(UserModel.StripeCustomerId))]
         public partial void UpdateUserModel(UpdateUserProfileDTO dto, UserModel target);
 
         public partial List<EmployeeDTO> ToEmployeeDtoList(List<UserModel> users);

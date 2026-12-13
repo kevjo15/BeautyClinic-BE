@@ -12,19 +12,23 @@ namespace Application_Layer.Commands.ServiceCommands.CreateService
         private readonly IServiceRepository _serviceRepository;
         private readonly IApplicationMapper _mapper;
         private readonly ILogger<CreateServiceCommandHandler> _logger;
+        private readonly ICatalogAuthorizationService _authorization;
 
         public CreateServiceCommandHandler(
             IServiceRepository serviceRepository,
             IApplicationMapper mapper,
-            ILogger<CreateServiceCommandHandler> logger)
+            ILogger<CreateServiceCommandHandler> logger,
+            ICatalogAuthorizationService authorization)
         {
             _serviceRepository = serviceRepository;
             _mapper = mapper;
             _logger = logger;
+            _authorization = authorization;
         }
 
         public async Task<OperationResult<ServiceModel>> Handle(CreateServiceCommand request, CancellationToken cancellationToken)
         {
+            _authorization.EnsureCanManageCatalog();
             try
             {
                 var service = _mapper.ToServiceModel(request.ServiceDto);

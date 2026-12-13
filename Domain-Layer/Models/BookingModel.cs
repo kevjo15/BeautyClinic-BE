@@ -1,9 +1,19 @@
+using Domain_Layer.Models.SaaS;
+
 namespace Domain_Layer.Models
 {
     public class BookingModel
     {
         public Guid Id { get; set; }
-        public string UserId { get; set; } = string.Empty;
+        public Guid TenantId { get; set; }
+        public Guid OrganizationId { get; set; }
+        public Guid LocationId { get; set; }
+        [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+        public string? LocationName { get; set; }
+        [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+        public string? LocationSlug { get; set; }
+        public string? UserId { get; set; }
+        public Guid? CustomerRecordId { get; set; }
         public Guid ServiceId { get; set; }
         public DateTime StartTime { get; set; }
         public DateTime EndTime { get; set; }
@@ -18,6 +28,7 @@ namespace Domain_Layer.Models
         /// avbokade rader så att beteendet är identiskt med tidigare hård radering.
         /// </summary>
         public BookingStatus Status { get; set; } = BookingStatus.Active;
+        public BookingSource Source { get; set; } = BookingSource.CustomerOnline;
 
         /// <summary>
         /// När påminnelsen inför bokningen skickades (svensk väggtid). Null = ännu
@@ -48,14 +59,37 @@ namespace Domain_Layer.Models
 
         // Navigation properties
         public UserModel? User { get; set; }
+        public CustomerRecordModel? CustomerRecord { get; set; }
         public UserModel? Employee { get; set; }
         public ServiceModel? Service { get; set; }
+    }
+
+    public enum BookingSource
+    {
+        CustomerOnline,
+        StaffAssisted,
+        WalkIn,
+
+        /// <summary>
+        /// ADR 0022: kunden bokade själv online utan konto, efter verifierad
+        /// e-post. Ägs av en organisationsägd CustomerRecord, inte av en Identity.
+        /// </summary>
+        GuestOnline
     }
 
     public enum BookingStatus
     {
         /// <summary>Aktiv bokning (kommande eller genomförd).</summary>
         Active,
+
+        /// <summary>Kunden har anlänt till platsen.</summary>
+        Arrived,
+
+        /// <summary>Behandlingen pågår.</summary>
+        InProgress,
+
+        /// <summary>Besöket är operativt slutfört; säger inget om betalning på plats.</summary>
+        Completed,
 
         /// <summary>Avbokad. Behålls i databasen för uppföljning/rapportering.</summary>
         Cancelled,

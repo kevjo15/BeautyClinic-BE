@@ -1,7 +1,10 @@
 using Domain_Layer.Models;
+using Domain_Layer.Models.SaaS;
 using Infrastructure_Layer.Database;
 using Infrastructure_Layer.Identity;
+using Infrastructure_Layer.Tenancy;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
 
 namespace Infrastructure_Layer.DataSeeder
 {
@@ -10,16 +13,30 @@ namespace Infrastructure_Layer.DataSeeder
         private readonly RoleManager<IdentityRole> _roleManager;
         private readonly UserManager<ApplicationUser> _userManager;
         private readonly ElsaBeautyDbContext _context;
+        private readonly DeploymentProvisioner _provisioner;
 
-        public DataSeeder(RoleManager<IdentityRole> roleManager, UserManager<ApplicationUser> userManager, ElsaBeautyDbContext context)
+        /// <summary>
+        /// ADR 0023: driftsättningens klinik, upplöst en gång per körning. Seedern
+        /// får aldrig skriva mot en inkompilerad identitet — då hamnar demodata och
+        /// administratörens medlemskap hos en klinik som inte finns i en ny
+        /// driftsättning.
+        /// </summary>
+        private ProvisionedScope _scope = null!;
+
+        public DataSeeder(
+            RoleManager<IdentityRole> roleManager,
+            UserManager<ApplicationUser> userManager,
+            ElsaBeautyDbContext context,
+            DeploymentProvisioner provisioner)
         {
             _roleManager = roleManager;
             _userManager = userManager;
             _context = context;
+            _provisioner = provisioner;
         }
 
-        // ImageUrl lagras som "<container>/<blobNamn>" — aldrig som färdig URL.
-        // SAS-läslänkar genereras vid varje läsning (se ServiceImageUrlResolver).
+        // Nya seedbilder använder blob-referenser. Befintliga publika bild-URL:er
+        // är kompatibilitetsdata som tillhör kliniken och får inte skrivas över.
         private static readonly Dictionary<Guid, string> ServiceImageBlobPaths = new()
         {
             [Guid.Parse("78BD2011-7143-4344-A909-03D533B1E99E")] = "images/services/c51afadc-460c-4901-8292-1f98c58cb355.png",
@@ -33,6 +50,8 @@ namespace Infrastructure_Layer.DataSeeder
 
         public async Task SeedAsync()
         {
+            _scope = await _provisioner.EnsureProvisionedAsync();
+
             var roles = new[] { "Admin", "Customer", "Employee" };
             foreach (var role in roles)
             {
@@ -111,6 +130,9 @@ namespace Infrastructure_Layer.DataSeeder
                     var schedules = weekdays.Select(day => new EmployeeScheduleModel
                     {
                         Id = Guid.NewGuid(),
+                        TenantId = _scope.TenantId,
+                        OrganizationId = _scope.OrganizationId,
+                        LocationId = _scope.LocationId,
                         EmployeeId = employee.Id,
                         DayOfWeek = day,
                         StartTime = new TimeSpan(9, 0, 0),
@@ -122,6 +144,8 @@ namespace Infrastructure_Layer.DataSeeder
                 }
             }
 
+            await EnsureLegacyMembershipsAsync();
+
             if (!_context.Categories.Any())
             {
                 var categories = new List<CategoryModel>
@@ -131,6 +155,15 @@ namespace Infrastructure_Layer.DataSeeder
                     new CategoryModel { Id = Guid.NewGuid(), Name = "Microneedling" },
                     new CategoryModel { Id = Guid.NewGuid(), Name = "Laser Treatments" },
                 };
+
+                // ADR 0023: kliniken sätts uttryckligen. Tidigare fylldes den i av
+                // ett defaultvärde i databasen, vilket dolde att seedern aldrig
+                // angav vem raderna tillhörde.
+                foreach (var category in categories)
+                {
+                    category.TenantId = _scope.TenantId;
+                    category.OrganizationId = _scope.OrganizationId;
+                }
 
                 _context.Categories.AddRange(categories);
                 await _context.SaveChangesAsync();
@@ -204,6 +237,9 @@ namespace Infrastructure_Layer.DataSeeder
 
                 foreach (var service in services)
                 {
+                    service.TenantId = _scope.TenantId;
+                    service.OrganizationId = _scope.OrganizationId;
+
                     if (ServiceImageBlobPaths.TryGetValue(service.Id, out var blobPath))
                     {
                         service.ImageUrl = blobPath;
@@ -215,23 +251,165 @@ namespace Infrastructure_Layer.DataSeeder
             }
 
             await NormalizeLegacyImageUrlsAsync();
+            await EnsureLegacyEligibilityAsync();
         }
 
         /// <summary>
-        /// Äldre databaser kan ha fulla URL:er lagrade i ImageUrl (t.ex. Azurite-adresser
-        /// från en tidigare seeder). Skriv om kända rader till blob-paths så att
-        /// SAS-generering vid läsning fungerar. Idempotent — no-op när inget matchar.
+        /// Idempotent ADR 0012-backfill för färska databaser: varje aktiv Location
+        /// Employee blir bokningsbar för varje Elsa-behandling, så nuvarande
+        /// beteende bevaras exakt. Befintliga databaser täcks av migrationens
+        /// SQL-backfill; denna metod fyller bara luckor.
+        /// </summary>
+        private async Task EnsureLegacyEligibilityAsync()
+        {
+            var employeeIds = await _context.LocationMemberships
+                .Where(membership =>
+                    membership.LocationId == _scope.LocationId &&
+                    membership.Role == LocationMembershipRole.Employee &&
+                    membership.IsActive)
+                .Select(membership => membership.UserId)
+                .ToListAsync();
+            var serviceIds = await _context.Services
+                .Where(service =>
+                    service.TenantId == _scope.TenantId &&
+                    service.OrganizationId == _scope.OrganizationId)
+                .Select(service => service.Id)
+                .ToListAsync();
+            var existing = await _context.EmployeeServiceEligibilities
+                .Where(eligibility => eligibility.LocationId == _scope.LocationId)
+                .Select(eligibility => new { eligibility.EmployeeId, eligibility.ServiceId })
+                .ToListAsync();
+            var existingPairs = existing
+                .Select(pair => (pair.EmployeeId, pair.ServiceId))
+                .ToHashSet();
+
+            var createdAt = DateTime.UtcNow;
+            foreach (var employeeId in employeeIds)
+            {
+                foreach (var serviceId in serviceIds)
+                {
+                    if (existingPairs.Contains((employeeId, serviceId)))
+                    {
+                        continue;
+                    }
+
+                    _context.EmployeeServiceEligibilities.Add(new EmployeeServiceEligibilityModel
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = _scope.TenantId,
+                        OrganizationId = _scope.OrganizationId,
+                        LocationId = _scope.LocationId,
+                        EmployeeId = employeeId,
+                        ServiceId = serviceId,
+                        IsActive = true,
+                        CreatedAt = createdAt
+                    });
+                }
+            }
+
+            await _context.SaveChangesAsync();
+        }
+
+        private async Task EnsureLegacyMembershipsAsync()
+        {
+            var createdAt = DateTime.UtcNow;
+            var admins = await _userManager.GetUsersInRoleAsync("Admin");
+
+            foreach (var admin in admins)
+            {
+                if (!await _context.TenantMemberships.AnyAsync(membership =>
+                        membership.TenantId == _scope.TenantId && membership.UserId == admin.Id))
+                {
+                    _context.TenantMemberships.Add(new TenantMembershipModel
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = _scope.TenantId,
+                        UserId = admin.Id,
+                        Role = TenantMembershipRole.Owner,
+                        IsActive = true,
+                        CreatedAt = createdAt
+                    });
+                }
+
+                if (!await _context.OrganizationMemberships.AnyAsync(membership =>
+                        membership.OrganizationId == _scope.OrganizationId && membership.UserId == admin.Id))
+                {
+                    _context.OrganizationMemberships.Add(new OrganizationMembershipModel
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = _scope.TenantId,
+                        OrganizationId = _scope.OrganizationId,
+                        UserId = admin.Id,
+                        Role = OrganizationMembershipRole.Administrator,
+                        IsActive = true,
+                        CreatedAt = createdAt
+                    });
+                }
+
+                if (!await _context.LocationMemberships.AnyAsync(membership =>
+                        membership.LocationId == _scope.LocationId && membership.UserId == admin.Id))
+                {
+                    _context.LocationMemberships.Add(new LocationMembershipModel
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = _scope.TenantId,
+                        OrganizationId = _scope.OrganizationId,
+                        LocationId = _scope.LocationId,
+                        UserId = admin.Id,
+                        Role = LocationMembershipRole.Employee,
+                        IsActive = true,
+                        CreatedAt = createdAt
+                    });
+                }
+            }
+
+            await _context.SaveChangesAsync();
+
+            var employees = await _userManager.GetUsersInRoleAsync("Employee");
+            foreach (var employee in employees)
+            {
+                if (await _context.LocationMemberships.AnyAsync(membership =>
+                        membership.LocationId == _scope.LocationId && membership.UserId == employee.Id))
+                {
+                    continue;
+                }
+
+                _context.LocationMemberships.Add(new LocationMembershipModel
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = _scope.TenantId,
+                    OrganizationId = _scope.OrganizationId,
+                    LocationId = _scope.LocationId,
+                    UserId = employee.Id,
+                    Role = LocationMembershipRole.Employee,
+                    IsActive = true,
+                    CreatedAt = createdAt
+                });
+            }
+
+            await _context.SaveChangesAsync();
+        }
+
+        /// <summary>
+        /// Rätta endast den tidigare lokala seederns exakta Azurite-adresser.
+        /// En känd tjänsts identitet ger aldrig rätt att ersätta klinikens egen
+        /// bild: externa URL:er, andra objekt och okända referenser bevaras ordagrant.
         /// </summary>
         private async Task NormalizeLegacyImageUrlsAsync()
         {
-            var legacyServices = _context.Services
-                .Where(s => s.ImageUrl.StartsWith("http"))
-                .ToList();
+            var seedIds = ServiceImageBlobPaths.Keys.ToArray();
+            var legacyServices = await _context.Services
+                .Where(service =>
+                    service.TenantId == _scope.TenantId &&
+                    service.OrganizationId == _scope.OrganizationId &&
+                    seedIds.Contains(service.Id))
+                .ToListAsync();
 
             var changed = false;
             foreach (var service in legacyServices)
             {
-                if (ServiceImageBlobPaths.TryGetValue(service.Id, out var blobPath))
+                if (ServiceImageBlobPaths.TryGetValue(service.Id, out var blobPath) &&
+                    IsHistoricalAzuriteSeedUrl(service.ImageUrl, blobPath))
                 {
                     service.ImageUrl = blobPath;
                     changed = true;
@@ -243,5 +421,17 @@ namespace Infrastructure_Layer.DataSeeder
                 await _context.SaveChangesAsync();
             }
         }
+
+        private static bool IsHistoricalAzuriteSeedUrl(string reference, string expectedBlobPath) =>
+            Uri.TryCreate(reference, UriKind.Absolute, out var uri) &&
+            uri.IsWellFormedOriginalString() &&
+            uri.Scheme == Uri.UriSchemeHttp &&
+            uri.Host == "127.0.0.1" &&
+            uri.Port == 10000 &&
+            string.IsNullOrEmpty(uri.UserInfo) &&
+            string.IsNullOrEmpty(uri.Fragment) &&
+            string.Equals(uri.AbsolutePath, $"/devstoreaccount1/{expectedBlobPath}", StringComparison.Ordinal) &&
+            (string.Equals(reference, $"http://127.0.0.1:10000/devstoreaccount1/{expectedBlobPath}", StringComparison.Ordinal) ||
+             reference.StartsWith($"http://127.0.0.1:10000/devstoreaccount1/{expectedBlobPath}?", StringComparison.Ordinal));
     }
 }

@@ -1,15 +1,21 @@
+using Application_Layer.Commands.CustomerRecordCommands.LinkCustomerRecord;
 using Application_Layer.Commands.UserCommands.Avatar.DeleteMyAvatar;
 using Application_Layer.Commands.UserCommands.Avatar.UploadMyAvatar;
 using Application_Layer.Commands.UserCommands.DeleteMyAccount;
 using Application_Layer.Commands.UserCommands.Update;
 using Application_Layer.Commands.UserCommands.UpdatePassword;
 using Application_Layer.DTOs;
+using Application_Layer.Queries.CustomerRecordQueries.GetCustomerRecordLinkStatus;
+using Application_Layer.Queries.UserQueries.GetMyBusinessContext;
+using Application_Layer.Queries.UserQueries.GetMyBusinessLocations;
 using Application_Layer.Queries.UserQueries.GetMyProfile;
 using Application_Layer.Queries.UserQueries.GetUserName;
 using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using System.Security.Claims;
+using API_Layer.Tenancy;
+using Application_Layer.Interfaces;
 
 namespace API_Layer.Controllers;
 
@@ -19,10 +25,17 @@ namespace API_Layer.Controllers;
 public class MeController : BaseApiController
 {
     private readonly IMediator _mediator;
+    private readonly IBusinessScopeResolver _businessScopeResolver;
+    private readonly BusinessScopeSelectionCookie _selectionCookie;
 
-    public MeController(IMediator mediator)
+    public MeController(
+        IMediator mediator,
+        IBusinessScopeResolver businessScopeResolver,
+        BusinessScopeSelectionCookie selectionCookie)
     {
         _mediator = mediator;
+        _businessScopeResolver = businessScopeResolver;
+        _selectionCookie = selectionCookie;
     }
 
     [HttpPut("profile")]
@@ -49,7 +62,10 @@ public class MeController : BaseApiController
         if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
 
         var email = GetClaimValue(ClaimTypes.Email);
-        var role = GetClaimValue(ClaimTypes.Role);
+        var roles = User.FindAll(ClaimTypes.Role).Select(claim => claim.Value).ToArray();
+        var role = new[] { "Admin", "Employee", "Customer" }
+            .FirstOrDefault(candidate => roles.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+            ?? roles.Order(StringComparer.Ordinal).FirstOrDefault();
 
         var profile = await _mediator.Send(new GetMyProfileQuery(userId));
         if (profile is null)
@@ -62,7 +78,64 @@ public class MeController : BaseApiController
         return Ok(profile);
     }
 
+    /// <summary>
+    /// Returns the active server-resolved Tenant, Organization and Location for
+    /// display/bootstrap. The client cannot select scope through this endpoint.
+    /// </summary>
+    [HttpGet("business-context")]
+    public async Task<ActionResult<BusinessContextDTO>> GetBusinessContext(
+        CancellationToken cancellationToken)
+    {
+        return Ok(await _mediator.Send(new GetMyBusinessContextQuery(), cancellationToken));
+    }
+
+    /// <summary>
+    /// Lists active locations the current staff identity may select. The list is
+    /// orientation only; the switch endpoint revalidates its target.
+    /// </summary>
+    [HttpGet("business-context/locations")]
+    public async Task<ActionResult<IReadOnlyList<BusinessLocationOptionDTO>>> GetBusinessLocations(
+        CancellationToken cancellationToken)
+    {
+        return Ok(await _mediator.Send(new GetMyBusinessLocationsQuery(), cancellationToken));
+    }
+
+    /// <summary>
+    /// Selects an active location after exact server-side membership validation.
+    /// The protected cookie is a hint and is revalidated on every request/hub scope.
+    /// </summary>
+    [HttpPut("business-context/location")]
+    public async Task<IActionResult> SelectBusinessLocation(
+        [FromBody] SelectBusinessLocationRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
+        if (request.LocationId == Guid.Empty)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Invalid location selection",
+                Detail = "locationId is required.",
+                Status = StatusCodes.Status400BadRequest,
+            });
+        }
+
+        var selectedScope = await _businessScopeResolver.ResolveLocationAsync(
+            userId,
+            request.LocationId,
+            cancellationToken);
+        if (selectedScope is null)
+        {
+            return NotFound();
+        }
+
+        _selectionCookie.WriteLocation(HttpContext, userId, selectedScope.LocationId);
+        return NoContent();
+    }
+
     [HttpPost("avatar")]
+    [RequestSizeLimit(UploadLimits.MaxImageUploadRequestBytes)]
+    [RequestFormLimits(MultipartBodyLengthLimit = UploadLimits.MaxImageUploadRequestBytes)]
     public async Task<IActionResult> UploadAvatar(IFormFile file, CancellationToken ct)
     {
         if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
@@ -88,6 +161,34 @@ public class MeController : BaseApiController
 
         var result = await _mediator.Send(new DeleteMyAvatarCommand(userId), ct);
         return HandleResult(result, () => Ok(new { message = "Profilbilden har tagits bort." }));
+    }
+
+    /// <summary>
+    /// ADR 0022: kan det inloggade kontot kopplas till klinikens kundpost?
+    /// Svaret säger bara om en koppling är möjlig, aldrig vad kliniken har
+    /// registrerat om personen.
+    /// </summary>
+    [HttpGet("customer-record")]
+    public async Task<IActionResult> GetCustomerRecordLink(CancellationToken ct)
+    {
+        if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
+
+        var result = await _mediator.Send(new GetCustomerRecordLinkStatusQuery(userId), ct);
+        return HandleResult(result);
+    }
+
+    /// <summary>
+    /// Kopplar kontot till klinikens kundpost. Kunden pekar aldrig ut posten —
+    /// servern matchar på kontots egen bekräftade e-post och kopplar bara vid en
+    /// entydig träff.
+    /// </summary>
+    [HttpPost("customer-record/link")]
+    public async Task<IActionResult> LinkCustomerRecord(CancellationToken ct)
+    {
+        if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
+
+        var result = await _mediator.Send(new LinkCustomerRecordCommand(userId), ct);
+        return HandleResult(result);
     }
 
     [HttpGet("name")]
@@ -126,3 +227,5 @@ public class MeController : BaseApiController
         });
     }
 }
+
+public sealed record SelectBusinessLocationRequest(Guid LocationId);

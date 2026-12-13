@@ -10,13 +10,17 @@ namespace Test_Layer.BookingTests;
 public class GetBookingsReportQueryHandlerTests
 {
     private IBookingRepository _bookingRepository = null!;
+    private IBookingAuthorizationService _authorization = null!;
+    private IAuditEventWriter _audit = null!;
     private GetBookingsReportQueryHandler _handler = null!;
 
     [SetUp]
     public void SetUp()
     {
         _bookingRepository = A.Fake<IBookingRepository>();
-        _handler = new GetBookingsReportQueryHandler(_bookingRepository);
+        _authorization = A.Fake<IBookingAuthorizationService>();
+        _audit = A.Fake<IAuditEventWriter>();
+        _handler = new GetBookingsReportQueryHandler(_bookingRepository, _authorization, _audit);
     }
 
     private static BookingModel Booking(string serviceName, decimal price, DateTime start) => new()

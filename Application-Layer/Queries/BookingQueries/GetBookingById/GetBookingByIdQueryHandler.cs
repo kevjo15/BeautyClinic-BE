@@ -10,11 +10,18 @@ namespace Application_Layer.Queries.BookingQueries.GetBookingById
     {
         private readonly IBookingRepository _bookingRepository;
         private readonly IApplicationMapper _mapper;
+        private readonly IBookingAuthorizationService _authorization;
+        private readonly ICustomerRecordRepository _customers;
 
-        public GetBookingByIdQueryHandler(IBookingRepository bookingRepository, IApplicationMapper mapper)
+        public GetBookingByIdQueryHandler(
+            IBookingRepository bookingRepository,
+            IApplicationMapper mapper,
+            IBookingAuthorizationService authorization, ICustomerRecordRepository customers)
         {
             _bookingRepository = bookingRepository;
             _mapper = mapper;
+            _authorization = authorization;
+            _customers = customers;
         }
 
         public async Task<OperationResult<BookingDTO>> Handle(GetBookingByIdQuery request, CancellationToken cancellationToken)
@@ -28,11 +35,18 @@ namespace Application_Layer.Queries.BookingQueries.GetBookingById
                     OperationFailureType.NotFound);
             }
 
-            if (!request.CanManageBooking && booking.UserId != request.RequestingUserId)
+            if (!await Application_Layer.Common.BookingOwnership.IsOwnedByAsync(booking, request.RequestingUserId, _customers))
             {
-                return OperationResult<BookingDTO>.Failure(
-                    "You do not have access to this booking.",
-                    OperationFailureType.Forbidden);
+                if (request.CanManageBooking)
+                {
+                    _authorization.EnsureCanManageBookings();
+                }
+                else
+                {
+                    return OperationResult<BookingDTO>.Failure(
+                        $"Booking with ID {request.Id} was not found.",
+                        OperationFailureType.NotFound);
+                }
             }
 
             return OperationResult<BookingDTO>.Success(_mapper.ToBookingDto(booking));

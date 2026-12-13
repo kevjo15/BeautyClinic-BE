@@ -1,13 +1,9 @@
-using Application_Layer.Commands.BookingCommands.SendDueBookingReminders;
-using MediatR;
-
 namespace API_Layer.Workers
 {
     /// <summary>
-    /// Periodiskt bakgrundsjobb som skickar bokningspåminnelser. All logik ligger i
-    /// <see cref="SendDueBookingRemindersCommand"/> (testbar, loggas av MediatR-pipelinen);
-    /// den här klassen är bara timern. Kommandots beroenden är scoped
-    /// (INotificationService, DbContext), så varje tick kör i en egen DI-scope.
+    /// Periodiskt bakgrundsjobb som skickar bokningspåminnelser. Den här klassen är
+    /// bara timern; koordinatorn skapar en separat Tenant/Organization/Location-scope
+    /// per aktiv plats innan MediatR och business repositories används.
     ///
     /// Config (sektion "Reminders"): Enabled (default true), LeadTimeHours (default 24),
     /// PollIntervalMinutes (default 5).
@@ -16,16 +12,16 @@ namespace API_Layer.Workers
     {
         private static readonly TimeSpan StartupDelay = TimeSpan.FromSeconds(30);
 
-        private readonly IServiceScopeFactory _scopeFactory;
+        private readonly BookingReminderRunCoordinator _coordinator;
         private readonly IConfiguration _configuration;
         private readonly ILogger<BookingReminderWorker> _logger;
 
         public BookingReminderWorker(
-            IServiceScopeFactory scopeFactory,
+            BookingReminderRunCoordinator coordinator,
             IConfiguration configuration,
             ILogger<BookingReminderWorker> logger)
         {
-            _scopeFactory = scopeFactory;
+            _coordinator = coordinator;
             _configuration = configuration;
             _logger = logger;
         }
@@ -55,9 +51,7 @@ namespace API_Layer.Workers
                 {
                     try
                     {
-                        using var scope = _scopeFactory.CreateScope();
-                        var mediator = scope.ServiceProvider.GetRequiredService<IMediator>();
-                        await mediator.Send(new SendDueBookingRemindersCommand(leadTimeHours), stoppingToken);
+                        await _coordinator.RunAsync(leadTimeHours, stoppingToken);
                     }
                     catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                     {

@@ -1,3 +1,5 @@
+using Application_Layer.Mapping;
+using API_Layer.Tenancy;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
 using MediatR;
@@ -7,11 +9,16 @@ using Application_Layer.Commands.BookingCommands.UpdateBooking;
 using Application_Layer.Commands.BookingCommands.CancelBooking;
 using Application_Layer.Commands.BookingCommands.MarkBookingNoShow;
 using Application_Layer.Commands.BookingCommands.AssignEmployee;
+using Application_Layer.Commands.BookingCommands.SetReceptionWorkflowStatus;
+using Application_Layer.Commands.ReceptionCommands.CreateCustomerRecord;
+using Application_Layer.Commands.ReceptionCommands.CreateReceptionBooking;
 using Application_Layer.Queries.BookingQueries.GetBookingById;
 using Application_Layer.Queries.BookingQueries.GetAvailableTimeSlots;
 using Application_Layer.Queries.BookingQueries.GetAllBookings;
 using Application_Layer.Queries.BookingQueries.GetBookingsReport;
 using Application_Layer.Queries.BookingQueries.GetEmployeeBookings;
+using Application_Layer.Queries.BookingQueries.GetReceptionDay;
+using Application_Layer.Queries.ReceptionQueries.SearchCustomerRecords;
 using Application_Layer.Common;
 using Application_Layer.DTOs;
 using System.Text;
@@ -23,11 +30,13 @@ namespace API_Layer.Controllers
     [Authorize]
     public class BookingController : BaseApiController
     {
-        private readonly IMediator _mediator;
+        private readonly BookingRequestDispatcher _mediator;
+        private readonly IApplicationMapper _mapper;
 
-        public BookingController(IMediator mediator)
+        public BookingController(BookingRequestDispatcher mediator, IApplicationMapper mapper)
         {
             _mediator = mediator;
+            _mapper = mapper;
         }
 
         [HttpGet("report")]
@@ -35,7 +44,7 @@ namespace API_Layer.Controllers
         public async Task<ActionResult<BookingsReportDTO>> GetReport(
             [FromQuery] DateTime from, [FromQuery] DateTime to, CancellationToken ct)
         {
-            var report = await _mediator.Send(new GetBookingsReportQuery(from, to), ct);
+            var report = await _mediator.SendAsync(new GetBookingsReportQuery(from, to), ct);
             return Ok(report);
         }
 
@@ -44,7 +53,7 @@ namespace API_Layer.Controllers
         public async Task<IActionResult> GetReportCsv(
             [FromQuery] DateTime from, [FromQuery] DateTime to, CancellationToken ct)
         {
-            var report = await _mediator.Send(new GetBookingsReportQuery(from, to), ct);
+            var report = await _mediator.SendAsync(new GetBookingsReportQuery(from, to, ForExport: true), ct);
             var csv = BookingsReportCsvBuilder.Build(report);
 
             // UTF-8 BOM så svensk Excel läser åäö korrekt
@@ -63,8 +72,10 @@ namespace API_Layer.Controllers
 
             createDto.UserId = userId;
             var command = new CreateBookingCommand(createDto);
-            var result = await _mediator.Send(command);
-            return HandleResult(result);
+            var result = string.IsNullOrWhiteSpace(createDto.PaymentIntentId)
+                ? await _mediator.SendAsync(command)
+                : await _mediator.SendAsync(new ReconcilePaidBookingCommand(createDto.PaymentIntentId, userId));
+            return HandleResult(result, booking => Ok(_mapper.ToBookingDto(booking)));
         }
 
         /// <summary>
@@ -77,8 +88,8 @@ namespace API_Layer.Controllers
             if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
 
             // userId skickas med så avstämningen kan verifiera att betalningen tillhör anroparen.
-            var result = await _mediator.Send(new ReconcilePaidBookingCommand(body.PaymentIntentId, userId));
-            return HandleResult(result);
+            var result = await _mediator.SendAsync(new ReconcilePaidBookingCommand(body.PaymentIntentId, userId));
+            return HandleResult(result, booking => Ok(_mapper.ToBookingDto(booking)));
         }
 
         [HttpGet("{id}")]
@@ -86,8 +97,8 @@ namespace API_Layer.Controllers
         {
             if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
 
-            var query = new GetBookingByIdQuery(id, userId, User.IsInRole("Employee"));
-            var result = await _mediator.Send(query);
+            var query = new GetBookingByIdQuery(id, userId, (User.IsInRole("Employee") || User.IsInRole("Admin")));
+            var result = await _mediator.SendAsync(query);
             return HandleResult(result);
         }
 
@@ -97,7 +108,7 @@ namespace API_Layer.Controllers
             if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
 
             var query = new GetBookingsByUserIdQuery(userId);
-            var bookings = await _mediator.Send(query);
+            var bookings = await _mediator.SendAsync(query);
             return Ok(bookings);
         }
 
@@ -106,9 +117,9 @@ namespace API_Layer.Controllers
         {
             if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
 
-            var command = new UpdateBookingCommand(id, userId, User.IsInRole("Employee"), updateDto);
-            var result = await _mediator.Send(command);
-            return HandleResult(result);
+            var command = new UpdateBookingCommand(id, userId, (User.IsInRole("Employee") || User.IsInRole("Admin")), updateDto);
+            var result = await _mediator.SendAsync(command);
+            return HandleResult(result, booking => Ok(_mapper.ToBookingDto(booking)));
         }
 
         [HttpDelete("{id}")]
@@ -116,8 +127,8 @@ namespace API_Layer.Controllers
         {
             if (!TryGetCurrentUserId(out var userId)) return Unauthorized();
 
-            var command = new CancelBookingCommand(id, userId, User.IsInRole("Employee"));
-            var result = await _mediator.Send(command);
+            var command = new CancelBookingCommand(id, userId, (User.IsInRole("Employee") || User.IsInRole("Admin")));
+            var result = await _mediator.SendAsync(command);
             return HandleResult(result);
         }
 
@@ -126,7 +137,7 @@ namespace API_Layer.Controllers
         [Authorize(Roles = "Admin,Employee")]
         public async Task<IActionResult> MarkNoShow(Guid id, CancellationToken ct)
         {
-            var result = await _mediator.Send(new MarkBookingNoShowCommand(id), ct);
+            var result = await _mediator.SendAsync(new MarkBookingNoShowCommand(id), ct);
             return HandleResult(result, () => Ok(new { message = "Bokningen har markerats som utebliven." }));
         }
 
@@ -141,7 +152,7 @@ namespace API_Layer.Controllers
                 return BadRequest("employeeId is required.");
 
             var query = new GetAvailableTimeSlotsQuery(serviceId, employeeId, date);
-            var timeSlots = await _mediator.Send(query);
+            var timeSlots = await _mediator.SendAsync(query);
             return Ok(timeSlots);
         }
 
@@ -149,8 +160,8 @@ namespace API_Layer.Controllers
         [Authorize(Roles = "Admin,Employee")]
         public async Task<ActionResult<List<BookingDTO>>> GetBookingsByUserIdForEmployee(string userId)
         {
-            var query = new GetBookingsByUserIdQuery(userId);
-            var bookings = await _mediator.Send(query);
+            var query = new GetBookingsByUserIdQuery(userId, requireManagementAccess: true);
+            var bookings = await _mediator.SendAsync(query);
             return Ok(bookings);
         }
 
@@ -159,8 +170,83 @@ namespace API_Layer.Controllers
         public async Task<ActionResult<List<BookingDTO>>> GetAllBookings()
         {
             var query = new GetAllBookingsQuery();
-            var bookings = await _mediator.Send(query);
+            var bookings = await _mediator.SendAsync(query);
             return Ok(bookings);
+        }
+
+        [HttpGet("reception/day")]
+        [Authorize(Roles = "Admin,Employee")]
+        public async Task<ActionResult<List<BookingDTO>>> GetReceptionDay(
+            [FromQuery] DateOnly date,
+            CancellationToken cancellationToken)
+        {
+            var bookings = await _mediator.SendAsync(
+                new GetReceptionDayQuery(date), cancellationToken);
+            return Ok(bookings);
+        }
+
+        [HttpGet("reception/customers")]
+        [Authorize(Roles = "Admin,Employee")]
+        public async Task<ActionResult<List<ReceptionCustomerDTO>>> SearchReceptionCustomers(
+            [FromQuery] string? query,
+            CancellationToken cancellationToken)
+        {
+            var result = await _mediator.SendAsync(
+                new SearchCustomerRecordsQuery(query ?? string.Empty),
+                cancellationToken);
+            return HandleResult(result);
+        }
+
+        [HttpPost("reception/customers")]
+        [Authorize(Roles = "Admin,Employee")]
+        public async Task<ActionResult<ReceptionCustomerDTO>> CreateReceptionCustomer(
+            [FromBody] CreateReceptionCustomerDTO request,
+            CancellationToken cancellationToken)
+        {
+            var result = await _mediator.SendAsync(
+                new CreateCustomerRecordCommand(request),
+                cancellationToken);
+            return HandleResult(result);
+        }
+
+        [HttpPost("reception/bookings")]
+        [Authorize(Roles = "Admin,Employee")]
+        public async Task<ActionResult<BookingDTO>> CreateReceptionBooking(
+            [FromBody] CreateReceptionBookingDTO request,
+            CancellationToken cancellationToken)
+        {
+            if (!Enum.TryParse<Domain_Layer.Models.BookingSource>(
+                    request.Source, ignoreCase: true, out var source))
+            {
+                return BadRequest("Unknown booking source.");
+            }
+
+            var result = await _mediator.SendAsync(new CreateReceptionBookingCommand(
+                request.CustomerRecordId,
+                request.ServiceId,
+                request.EmployeeId,
+                request.StartTime,
+                source), cancellationToken);
+            return HandleResult(result);
+        }
+
+        [HttpPut("{id}/workflow-status")]
+        [Authorize(Roles = "Admin,Employee")]
+        public async Task<ActionResult<BookingDTO>> SetReceptionWorkflowStatus(
+            Guid id,
+            [FromBody] SetReceptionWorkflowStatusRequest request,
+            CancellationToken cancellationToken)
+        {
+            if (!Enum.TryParse<Domain_Layer.Models.BookingStatus>(
+                    request.Status, ignoreCase: true, out var status))
+            {
+                return BadRequest("Unknown workflow status.");
+            }
+
+            var result = await _mediator.SendAsync(
+                new SetReceptionWorkflowStatusCommand(id, status),
+                cancellationToken);
+            return HandleResult(result);
         }
 
         [HttpPut("{id}/employee")]
@@ -178,7 +264,7 @@ namespace API_Layer.Controllers
                 EmployeeId = request.EmployeeId
             };
 
-            var result = await _mediator.Send(command);
+            var result = await _mediator.SendAsync(command);
             return HandleResult(result, onFailure: error => NotFound(error));
         }
 
@@ -197,7 +283,7 @@ namespace API_Layer.Controllers
                 From = start,
                 To = end
             };
-            var bookings = await _mediator.Send(query);
+            var bookings = await _mediator.SendAsync(query);
             return Ok(bookings);
         }
     }
@@ -206,4 +292,6 @@ namespace API_Layer.Controllers
     {
         public string EmployeeId { get; set; } = string.Empty;
     }
+
+    public sealed record SetReceptionWorkflowStatusRequest(string Status);
 }

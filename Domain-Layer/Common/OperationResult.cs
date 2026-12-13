@@ -6,7 +6,8 @@ public enum OperationFailureType
     NotFound,
     Forbidden,
     Unauthorized,
-    Conflict
+    Conflict,
+    ExternalDependency
 }
 
 public class OperationResult

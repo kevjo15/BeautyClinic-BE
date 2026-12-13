@@ -24,7 +24,11 @@ public class GetCategoriesWithServicesQueryHandlerTests
         _fileService = A.Fake<IFileService>();
         _mapper = A.Fake<IApplicationMapper>();
 
-        var resolver = new ServiceImageUrlResolver(_fileService, NullLogger<ServiceImageUrlResolver>.Instance);
+        var scope = A.Fake<IBusinessScopeAccessor>();
+        A.CallTo(() => scope.Current).Returns(new ResolvedBusinessScope(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), null, null, null, null));
+        var resolver = new ServiceImageUrlResolver(
+            _fileService, scope, NullLogger<ServiceImageUrlResolver>.Instance);
         _handler = new GetCategoriesWithServicesQueryHandler(_categoryRepository, resolver, _mapper);
     }
 
@@ -40,7 +44,7 @@ public class GetCategoriesWithServicesQueryHandlerTests
                 Name = category.Name,
                 Services =
                 [
-                    new ServiceDTO { Name = "Läppfillers", ImageUrl = "images/services/a.png" }
+                    new ServiceDTO { Id = Guid.NewGuid(), Name = "Läppfillers", ImageUrl = "images/services/a.png" }
                 ]
             }
         };
@@ -49,7 +53,10 @@ public class GetCategoriesWithServicesQueryHandlerTests
             .Returns([category]);
         A.CallTo(() => _mapper.ToCategoryWithServicesDtoList(A<IEnumerable<CategoryModel>>._))
             .Returns(mappedDtos);
-        A.CallTo(() => _fileService.GenerateServiceImageReadUrlAsync("images/services/a.png", A<CancellationToken>._))
+        A.CallTo(() => _fileService.GenerateServiceImageReadUrlAsync(
+                A<ServiceImageOwner>._,
+                "images/services/a.png",
+                A<CancellationToken>._))
             .Returns("https://signed-url");
 
         var result = (await _handler.Handle(new GetCategoriesWithServicesQuery(), CancellationToken.None)).ToList();

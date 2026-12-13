@@ -24,7 +24,11 @@ public class GetAllServicesQueryHandlerTests
         _fileService = A.Fake<IFileService>();
         _mapper = A.Fake<IApplicationMapper>();
 
-        var resolver = new ServiceImageUrlResolver(_fileService, NullLogger<ServiceImageUrlResolver>.Instance);
+        var scope = A.Fake<IBusinessScopeAccessor>();
+        A.CallTo(() => scope.Current).Returns(new ResolvedBusinessScope(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), null, null, null, null));
+        var resolver = new ServiceImageUrlResolver(
+            _fileService, scope, NullLogger<ServiceImageUrlResolver>.Instance);
         _handler = new GetAllServicesQueryHandler(_serviceRepository, resolver, _mapper);
     }
 
@@ -47,7 +51,10 @@ public class GetAllServicesQueryHandlerTests
             .Returns([service]);
         A.CallTo(() => _mapper.ToServiceDtoList(A<IEnumerable<ServiceModel>>._))
             .Returns(mappedDtos);
-        A.CallTo(() => _fileService.GenerateServiceImageReadUrlAsync("images/services/image.jpg", A<CancellationToken>._))
+        A.CallTo(() => _fileService.GenerateServiceImageReadUrlAsync(
+                A<ServiceImageOwner>._,
+                "images/services/image.jpg",
+                A<CancellationToken>._))
             .Returns("https://signed-url");
 
         var result = (await _handler.Handle(new GetAllServicesQuery(), CancellationToken.None)).ToList();
@@ -79,7 +86,10 @@ public class GetAllServicesQueryHandlerTests
         var result = (await _handler.Handle(new GetAllServicesQuery(), CancellationToken.None)).ToList();
 
         Assert.That(result[0].ImageUrl, Is.EqualTo(string.Empty));
-        A.CallTo(() => _fileService.GenerateServiceImageReadUrlAsync(A<string>._, A<CancellationToken>._))
+        A.CallTo(() => _fileService.GenerateServiceImageReadUrlAsync(
+                A<ServiceImageOwner>._,
+                A<string>._,
+                A<CancellationToken>._))
             .MustNotHaveHappened();
     }
 }

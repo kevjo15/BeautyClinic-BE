@@ -96,7 +96,9 @@ namespace API_Layer.Controllers
 
         [Authorize(Roles = "Admin")]
         [HttpPost("{serviceId}/image")]
-        public async Task<ActionResult<UploadServiceImageResult>> UploadImage([FromRoute] Guid serviceId, IFormFile file, CancellationToken ct)
+        [RequestSizeLimit(UploadLimits.MaxImageUploadRequestBytes)]
+        [RequestFormLimits(MultipartBodyLengthLimit = UploadLimits.MaxImageUploadRequestBytes)]
+        public async Task<IActionResult> UploadImage([FromRoute] Guid serviceId, IFormFile file, CancellationToken ct)
         {
             if (file is null) return BadRequest("file is required");
 
@@ -110,7 +112,7 @@ namespace API_Layer.Controllers
                 memoryStream.ToArray());
 
             var res = await _mediator.Send(new UploadServiceImageCommand(serviceId, upload), ct);
-            return Ok(res);
+            return HandleResult(res);
         }
     }
 }

@@ -12,19 +12,23 @@ namespace Application_Layer.Commands.ServiceCommands.UpdateService
         private readonly IServiceRepository _serviceRepository;
         private readonly IApplicationMapper _mapper;
         private readonly ILogger<UpdateServiceCommandHandler> _logger;
+        private readonly ICatalogAuthorizationService _authorization;
 
         public UpdateServiceCommandHandler(
             IServiceRepository serviceRepository,
             IApplicationMapper mapper,
-            ILogger<UpdateServiceCommandHandler> logger)
+            ILogger<UpdateServiceCommandHandler> logger,
+            ICatalogAuthorizationService authorization)
         {
             _serviceRepository = serviceRepository;
             _mapper = mapper;
             _logger = logger;
+            _authorization = authorization;
         }
 
         public async Task<OperationResult<ServiceModel>> Handle(UpdateServiceCommand request, CancellationToken cancellationToken)
         {
+            _authorization.EnsureCanManageCatalog();
             try
             {
                 var existingService = await _serviceRepository.GetServiceByIdAsync(request.ServiceId);

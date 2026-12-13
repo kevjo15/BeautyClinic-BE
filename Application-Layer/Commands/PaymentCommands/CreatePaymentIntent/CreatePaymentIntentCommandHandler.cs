@@ -22,21 +22,39 @@ namespace Application_Layer.Commands.PaymentCommands.CreatePaymentIntent
             IServiceRepository serviceRepository,
             IStripePaymentService stripe,
             IConfiguration configuration,
-            ILogger<CreatePaymentIntentCommandHandler> logger)
+            ILogger<CreatePaymentIntentCommandHandler> logger,
+            IMerchantPaymentContext merchant,
+            IPaymentCustomerProvider paymentCustomers,
+            IBusinessScopeAccessor scopeAccessor, ILocationStaffRepository staff,
+            IEmployeeServiceEligibilityRepository eligibility, IWorkingTimeService workingTime)
         {
             _userRepository = userRepository;
             _serviceRepository = serviceRepository;
             _stripe = stripe;
             _configuration = configuration;
             _logger = logger;
+            _merchant = merchant;
+            _paymentCustomers = paymentCustomers;
+            _scopeAccessor = scopeAccessor;
+            _staff = staff; _eligibility = eligibility; _workingTime = workingTime;
         }
+
+        private readonly IMerchantPaymentContext _merchant;
+        private readonly IPaymentCustomerProvider _paymentCustomers;
+        private readonly IBusinessScopeAccessor _scopeAccessor;
+        private readonly ILocationStaffRepository _staff;
+        private readonly IEmployeeServiceEligibilityRepository _eligibility;
+        private readonly IWorkingTimeService _workingTime;
 
         public async Task<OperationResult<PaymentIntentResponseDTO>> Handle(
             CreatePaymentIntentCommand request, CancellationToken cancellationToken)
         {
-            if (!_stripe.IsConfigured)
+            // ADR 0005: klinikens anslutna konto krävs för direct charges.
+            var connectedAccount = await _merchant.RequireConnectedAccountAsync();
+            if (!connectedAccount.Successful)
             {
-                return OperationResult<PaymentIntentResponseDTO>.Failure("Betalning är inte konfigurerad.");
+                return OperationResult<PaymentIntentResponseDTO>.Failure(
+                    connectedAccount.Error!, connectedAccount.FailureType!.Value);
             }
 
             var user = await _userRepository.FindByIdAsync(request.UserId);
@@ -51,22 +69,22 @@ namespace Application_Layer.Commands.PaymentCommands.CreatePaymentIntent
                 return OperationResult<PaymentIntentResponseDTO>.Failure("Behandlingen hittades inte.", OperationFailureType.NotFound);
             }
 
+            if (service.Duration <= TimeSpan.Zero || string.IsNullOrWhiteSpace(request.EmployeeId) ||
+                request.StartTime <= SwedishTime.Now || !await _staff.IsActiveEmployeeAsync(request.EmployeeId) ||
+                !await _eligibility.IsEligibleAsync(request.EmployeeId, service.Id) ||
+                !await _workingTime.IsWithinWorkingTimeAsync(request.EmployeeId, request.StartTime, request.StartTime.Add(service.Duration)))
+                return OperationResult<PaymentIntentResponseDTO>.Failure("Den valda tiden är inte längre tillgänglig.");
+
             try
             {
-                var fullName = $"{user.FirstName} {user.LastName}".Trim();
-                var customerId = await _stripe.EnsureCustomerAsync(
-                    user.Id, user.Email, string.IsNullOrWhiteSpace(fullName) ? null : fullName,
-                    user.StripeCustomerId, cancellationToken);
-                if (customerId != user.StripeCustomerId)
-                {
-                    await _userRepository.SetStripeCustomerIdAsync(user.Id, customerId);
-                }
+                var customerId = await _paymentCustomers.EnsureAsync(
+                    connectedAccount.Data!, user, cancellationToken);
 
                 var currency = _configuration["Stripe:Currency"] ?? "sek";
                 var amountKr = service.Price;
 
                 var intent = await _stripe.CreatePaymentIntentAsync(
-                    customerId, PaymentAmounts.ToMinorUnit(amountKr), currency,
+                    connectedAccount.Data!, customerId, PaymentAmounts.ToMinorUnit(amountKr), currency,
                     $"Betalning för {service.Name}",
                     // Bokningsuppgifter i metadatan → betalningen kan stämmas av till en
                     // bokning via /payment-return ELLER webhook (orphan-skydd).
@@ -76,7 +94,15 @@ namespace Application_Layer.Commands.PaymentCommands.CreatePaymentIntent
                         ["serviceId"] = service.Id.ToString(),
                         ["employeeId"] = request.EmployeeId ?? string.Empty,
                         ["startTime"] = request.StartTime.ToString("o"),
-                        ["endTime"] = request.EndTime.ToString("o"),
+                        ["endTime"] = request.StartTime.Add(service.Duration).ToString("o"),
+                        ["tenantId"] = _scopeAccessor.Current.TenantId.ToString(),
+                        ["organizationId"] = _scopeAccessor.Current.OrganizationId.ToString(),
+                        // Salongen kunden faktiskt bokar på. Servern stämplar den
+                        // ur det upplösta scopet — klienten väljer den aldrig, lika
+                        // lite som den väljer pris. Webhooken bär ingen
+                        // X-Booking-Location och skulle annars falla tillbaka på
+                        // standardsalongen.
+                        ["locationId"] = _scopeAccessor.Current.LocationId.ToString(),
                     },
                     cancellationToken);
 
@@ -84,6 +110,7 @@ namespace Application_Layer.Commands.PaymentCommands.CreatePaymentIntent
                 {
                     ClientSecret = intent.ClientSecret,
                     Amount = amountKr,
+                    ConnectedAccountId = connectedAccount.Data!,
                 });
             }
             catch (Exception ex)

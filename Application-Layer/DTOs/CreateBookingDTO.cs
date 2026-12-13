@@ -11,6 +11,8 @@ namespace Application_Layer.DTOs
         /// <summary>Stripe payment-method-id från det sparade kortet (betala på plats/kort-på-fil).</summary>
         public string? PaymentMethodId { get; set; }
 
+        public string? SetupIntentId { get; set; }
+
         /// <summary>Stripe PaymentIntent-id om kunden betalade hela priset online.</summary>
         public string? PaymentIntentId { get; set; }
     }
