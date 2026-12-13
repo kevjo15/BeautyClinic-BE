@@ -404,3 +404,15 @@ appsettings.Production.json
 project-structure.md
 Instructions.md
 AI_GUIDE.md
+# Interna arbetsdokument och AI-instruktioner. Hålls utanför historiken:
+# de är skrivna för mig och mina verktyg, inte för någon som läser repot.
+# README.md är undantaget och ska committas.
+docs/
+AGENTS.md
+CLAUDE.md
+PLANS.md
+.ai-reviews/
+.claude/
+.agents/
+.codex/
+test-results/
