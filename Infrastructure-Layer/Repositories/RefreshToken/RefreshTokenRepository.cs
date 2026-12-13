@@ -48,6 +48,25 @@ namespace Infrastructure_Layer.Repositories.RefreshToken
             await _context.SaveChangesAsync();
         }
 
+        public async Task<bool> TryRotateAsync(string oldHash, UserRefreshToken successor, string? ipAddress)
+        {
+            await using var transaction = await _context.Database.BeginTransactionAsync();
+            var now = DateTime.UtcNow;
+            var consumed = await _context.UserRefreshTokens
+                .Where(token => token.TokenHash == oldHash && token.UserId == successor.UserId &&
+                    token.RevokedAt == null && token.ExpiresAt > now)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(token => token.RevokedAt, now)
+                    .SetProperty(token => token.RevokedByIp, ipAddress)
+                    .SetProperty(token => token.ReplacedByTokenHash, successor.TokenHash)
+                    .SetProperty(token => token.RevokedReason, "Rotated - replaced by new token"));
+            if (consumed != 1) return false;
+            _context.UserRefreshTokens.Add(successor);
+            await _context.SaveChangesAsync();
+            await transaction.CommitAsync();
+            return true;
+        }
+
         public async Task RevokeAllTokensForUserAsync(string userId, string? revokedByIp = null, string? reason = null)
         {
             var activeTokens = await GetActiveTokensByUserIdAsync(userId);

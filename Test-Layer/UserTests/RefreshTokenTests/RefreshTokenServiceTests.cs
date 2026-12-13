@@ -33,6 +33,32 @@ namespace Test_Layer.UserTests.RefreshTokenTests
         }
 
         [Test]
+        public void Constructor_WithoutConfiguredPepper_Throws()
+        {
+            var configuration = new ConfigurationBuilder().Build();
+
+            var exception = Assert.Throws<InvalidOperationException>(
+                () => new RefreshTokenService(_repository, configuration));
+
+            Assert.That(exception!.Message, Does.Contain("RefreshTokenPepper"));
+        }
+
+        [TestCase("")]
+        [TestCase("   ")]
+        public void Constructor_WithBlankPepper_Throws(string pepper)
+        {
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["JwtSettings:RefreshTokenPepper"] = pepper
+                })
+                .Build();
+
+            Assert.Throws<InvalidOperationException>(
+                () => new RefreshTokenService(_repository, configuration));
+        }
+
+        [Test]
         public async Task GenerateRefreshTokenAsync_ShouldCreateTokenWithHashedValue()
         {
             // Arrange
@@ -191,8 +217,8 @@ namespace Test_Layer.UserTests.RefreshTokenTests
             };
 
             A.CallTo(() => _repository.GetByTokenHashAsync(oldTokenHash)).Returns(oldToken);
-            A.CallTo(() => _repository.CreateAsync(A<UserRefreshToken>._))
-                .ReturnsLazily((UserRefreshToken t) => Task.FromResult(t));
+            A.CallTo(() => _repository.TryRotateAsync(oldTokenHash, A<UserRefreshToken>._, "127.0.0.1"))
+                .Returns(true);
 
             // Act
             var result = await _service.RotateRefreshTokenAsync(oldRawToken, "127.0.0.1", "Test-Agent");
@@ -207,16 +233,10 @@ namespace Test_Layer.UserTests.RefreshTokenTests
             Assert.IsNotEmpty(newRawToken);
             Assert.That(newTokenEntity.UserId, Is.EqualTo(userId));
 
-            // Verify old token was updated (revoked and replacement set)
-            A.CallTo(() => _repository.UpdateAsync(A<UserRefreshToken>.That.Matches(t =>
-                t.Id == oldToken.Id &&
-                t.RevokedAt != null &&
-                t.ReplacedByTokenHash == newTokenEntity.TokenHash)))
+            A.CallTo(() => _repository.TryRotateAsync(oldTokenHash,
+                A<UserRefreshToken>.That.Matches(t => t.TokenHash == newTokenEntity.TokenHash && t.UserId == userId), "127.0.0.1"))
                 .MustHaveHappenedOnceExactly();
-
-            // Verify new token was created
-            A.CallTo(() => _repository.CreateAsync(A<UserRefreshToken>._))
-                .MustHaveHappenedOnceExactly();
+            A.CallTo(() => _repository.CreateAsync(A<UserRefreshToken>._)).MustNotHaveHappened();
         }
 
         [Test]

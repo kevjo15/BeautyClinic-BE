@@ -20,13 +20,29 @@ public sealed class RefreshTokenService : IRefreshTokenService
     {
         _refreshTokenRepository = refreshTokenRepository;
         _configuration = configuration;
-        _pepper = configuration["JwtSettings:RefreshTokenPepper"] ?? "ElsaBeautyDefaultPepper2024";
+        _pepper = configuration["JwtSettings:RefreshTokenPepper"]
+            ?? throw new InvalidOperationException(
+                "JwtSettings:RefreshTokenPepper must be configured.");
+
+        if (string.IsNullOrWhiteSpace(_pepper))
+        {
+            throw new InvalidOperationException(
+                "JwtSettings:RefreshTokenPepper must be configured.");
+        }
     }
 
     public async Task<(string RawToken, UserRefreshToken TokenEntity)> GenerateRefreshTokenAsync(
         string userId,
         string? ipAddress = null,
         string? userAgent = null)
+    {
+        var (rawToken, tokenEntity) = NewToken(userId, ipAddress, userAgent);
+        await _refreshTokenRepository.CreateAsync(tokenEntity);
+        return (rawToken, tokenEntity);
+    }
+
+    private (string RawToken, UserRefreshToken TokenEntity) NewToken(
+        string userId, string? ipAddress, string? userAgent)
     {
         var randomBytes = new byte[64];
         using var rng = RandomNumberGenerator.Create();
@@ -47,7 +63,6 @@ public sealed class RefreshTokenService : IRefreshTokenService
             UserAgent = userAgent
         };
 
-        await _refreshTokenRepository.CreateAsync(tokenEntity);
         return (rawToken, tokenEntity);
     }
 
@@ -98,17 +113,14 @@ public sealed class RefreshTokenService : IRefreshTokenService
 
         var oldToken = validationResult.Data;
 
-        var (newRawToken, newTokenEntity) = await GenerateRefreshTokenAsync(
-            oldToken.UserId,
-            ipAddress,
-            userAgent);
+        var (newRawToken, newTokenEntity) = NewToken(oldToken.UserId, ipAddress, userAgent);
+        if (!await _refreshTokenRepository.TryRotateAsync(oldToken.TokenHash, newTokenEntity, ipAddress))
+        {
+            await _refreshTokenRepository.RevokeTokenChainAsync(oldToken.TokenHash,
+                ipAddress, "Concurrent refresh token reuse");
+            return OperationResult<RefreshTokenRotationResultDTO>.Failure("Refresh token was already consumed. Sign in again.");
+        }
 
-        oldToken.RevokedAt = DateTime.UtcNow;
-        oldToken.RevokedByIp = ipAddress;
-        oldToken.ReplacedByTokenHash = newTokenEntity.TokenHash;
-        oldToken.RevokedReason = "Rotated - replaced by new token";
-
-        await _refreshTokenRepository.UpdateAsync(oldToken);
         return OperationResult<RefreshTokenRotationResultDTO>.Success(
             new RefreshTokenRotationResultDTO(newRawToken, newTokenEntity));
     }

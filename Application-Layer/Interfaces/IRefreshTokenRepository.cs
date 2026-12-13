@@ -29,6 +29,8 @@ namespace Application_Layer.Interfaces
         /// </summary>
         Task UpdateAsync(UserRefreshToken refreshToken);
 
+        Task<bool> TryRotateAsync(string oldHash, UserRefreshToken successor, string? ipAddress);
+
         /// <summary>
         /// Revokes all active refresh tokens for a user.
         /// </summary>
