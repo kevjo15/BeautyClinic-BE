@@ -1,4 +1,5 @@
 using Application_Layer.Commands.UserCommands.ConfirmEmail;
+using Application_Layer.Commands.UserCommands.AcceptStaffInvitation;
 using Application_Layer.Commands.UserCommands.ForgotPassword;
 using Application_Layer.Commands.UserCommands.GoogleLogin;
 using Application_Layer.Commands.UserCommands.Login;
@@ -92,6 +93,20 @@ public class AuthController : BaseApiController
     {
         var result = await _mediator.Send(new ConfirmEmailCommand(confirmEmailDTO));
         return HandleResult(result, () => Ok(new { message = "E-postadressen har bekräftats." }));
+    }
+
+    [AllowAnonymous]
+    [EnableRateLimiting(RateLimitingExtensions.PasswordResetPolicy)]
+    [HttpPost("staff-invitations/accept")]
+    public async Task<IActionResult> AcceptStaffInvitation(
+        [FromBody] AcceptStaffInvitationRequest request)
+    {
+        var result = await _mediator.Send(new AcceptStaffInvitationCommand(
+            request.UserId,
+            request.Token,
+            request.Password,
+            request.ConfirmPassword));
+        return HandleResult(result, () => Ok(new { message = "Medarbetarkontot har aktiverats." }));
     }
 
     [AllowAnonymous]
@@ -250,3 +265,9 @@ public class AuthController : BaseApiController
         return HttpContext?.Request?.Headers["User-Agent"].FirstOrDefault();
     }
 }
+
+public sealed record AcceptStaffInvitationRequest(
+    string UserId,
+    string Token,
+    string Password,
+    string ConfirmPassword);
