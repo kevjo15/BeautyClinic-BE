@@ -257,8 +257,10 @@ app.UseBusinessScope();
 app.UseAuthorization();
 
 app.MapControllers();
-app.MapHub<ChatHub>("/chatHub").RequireCors("SignalRPolicy");
-app.MapHub<NotificationHub>("/notificationHub").RequireCors("SignalRPolicy");
+app.MapHub<ChatHub>("/chatHub", options => options.CloseOnAuthenticationExpiration = true)
+    .RequireCors("SignalRPolicy");
+app.MapHub<NotificationHub>("/notificationHub", options => options.CloseOnAuthenticationExpiration = true)
+    .RequireCors("SignalRPolicy");
 
 // Liveness: processen svarar — inga externa beroenden (Predicate filtrerar bort allt).
 // Readiness: databasen nåbar. Anonyma med avsikt (probes har inga credentials);
