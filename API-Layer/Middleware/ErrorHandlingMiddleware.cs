@@ -1,3 +1,4 @@
+using Application_Layer.Common;
 using FluentValidation;
 using Microsoft.AspNetCore.Mvc;
 
@@ -27,7 +28,14 @@ public sealed class ErrorHandlingMiddleware
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "An unhandled exception occurred while processing the request.");
+            if (ex is BusinessConflictException or BusinessAccessDeniedException or KeyNotFoundException or ValidationException)
+            {
+                _logger.LogWarning(ex, "A request was rejected by a server-side policy.");
+            }
+            else
+            {
+                _logger.LogError(ex, "An unhandled exception occurred while processing the request.");
+            }
             await WriteProblemDetailsAsync(context, ex);
         }
     }
@@ -36,7 +44,16 @@ public sealed class ErrorHandlingMiddleware
     {
         var problem = exception switch
         {
+            BusinessConflictException conflict => CreateProblem(StatusCodes.Status409Conflict, "Conflict", conflict.Message),
             ValidationException validationException => CreateValidationProblem(validationException),
+            BusinessAccessDeniedException accessDeniedException => CreateProblem(
+                StatusCodes.Status403Forbidden,
+                "Forbidden",
+                accessDeniedException.Message),
+            BusinessScopeUnavailableException scopeUnavailableException => CreateProblem(
+                StatusCodes.Status503ServiceUnavailable,
+                "Business Scope Unavailable",
+                scopeUnavailableException.Message),
             KeyNotFoundException keyNotFoundException => CreateProblem(StatusCodes.Status404NotFound, "Not Found", keyNotFoundException.Message),
             UnauthorizedAccessException unauthorizedAccessException => CreateProblem(StatusCodes.Status401Unauthorized, "Unauthorized", unauthorizedAccessException.Message),
             InvalidOperationException invalidOperationException => CreateProblem(StatusCodes.Status400BadRequest, "Invalid Operation", invalidOperationException.Message),

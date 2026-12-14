@@ -14,9 +14,10 @@ namespace Application_Layer.Commands.MessageCommands.SendMessage
                 .NotEmpty()
                 .WithMessage("Conversation ID is required.");
 
-            RuleFor(x => x.MessageDto.SenderId)
+            RuleFor(x => x.UserId)
                 .NotEmpty()
-                .WithMessage("Sender ID is required.");
+                .Must(userId => Guid.TryParse(userId, out _))
+                .WithMessage("An authenticated user ID is required.");
 
             RuleFor(x => x.MessageDto.Content)
                 .NotEmpty()

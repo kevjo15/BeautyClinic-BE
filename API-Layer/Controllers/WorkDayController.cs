@@ -20,8 +20,8 @@ public class WorkDayController : BaseApiController
     }
 
     [HttpGet("{employeeId}")]
-    [AllowAnonymous]
-    public async Task<ActionResult<List<EmployeeWorkDayDTO>>> GetWorkDays(
+    [Authorize(Roles = "Admin,Employee")]
+    public async Task<ActionResult<List<ScheduledWorkDayDTO>>> GetWorkDays(
         string employeeId,
         [FromQuery] string from,
         [FromQuery] string to)

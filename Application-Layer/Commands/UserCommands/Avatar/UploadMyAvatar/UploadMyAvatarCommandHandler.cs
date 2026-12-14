@@ -1,4 +1,5 @@
 using Application_Layer.Interfaces;
+using Application_Layer.Common;
 using Domain_Layer.Common;
 using MediatR;
 
@@ -28,7 +29,7 @@ namespace Application_Layer.Commands.UserCommands.Avatar.UploadMyAvatar
             }
 
             var (blobPath, sasUrl) = await _fileService.UploadUserAvatarAsync(
-                request.UserId, request.File, cancellationToken);
+                new UserAvatarOwner(request.UserId), request.File, cancellationToken);
 
             user.AvatarUrl = blobPath;
             var updateResult = await _userRepository.UpdateUserAsync(user);

@@ -58,6 +58,8 @@ public abstract class BaseApiController : ControllerBase
                 : StatusCode(StatusCodes.Status403Forbidden, result.Error),
             OperationFailureType.Unauthorized => Unauthorized(result.Error),
             OperationFailureType.Conflict => Conflict(result.Error),
+            OperationFailureType.ExternalDependency => StatusCode(
+                StatusCodes.Status503ServiceUnavailable, result.Error),
             _ => BadRequest(result.Error)
         };
     }

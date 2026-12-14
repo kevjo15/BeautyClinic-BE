@@ -1,4 +1,5 @@
 ﻿﻿using Domain_Layer.Models;
+using Domain_Layer.Models.SaaS;
 using Infrastructure_Layer.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
@@ -21,6 +22,21 @@ namespace Infrastructure_Layer.Database
         public DbSet<UserRefreshToken> UserRefreshTokens { get; set; }
         public DbSet<EmployeeScheduleModel> EmployeeSchedules { get; set; }
         public DbSet<EmployeeWorkDayModel> EmployeeWorkDays { get; set; }
+        public DbSet<TenantModel> Tenants { get; set; }
+        public DbSet<OrganizationModel> Organizations { get; set; }
+        public DbSet<LocationModel> Locations { get; set; }
+        public DbSet<TenantMembershipModel> TenantMemberships { get; set; }
+        public DbSet<OrganizationMembershipModel> OrganizationMemberships { get; set; }
+        public DbSet<LocationMembershipModel> LocationMemberships { get; set; }
+        public DbSet<AuditEventModel> AuditEvents { get; set; }
+        public DbSet<EmployeeServiceEligibilityModel> EmployeeServiceEligibilities { get; set; }
+        public DbSet<EmployeeAbsenceModel> EmployeeAbsences { get; set; }
+        public DbSet<CustomerRecordModel> CustomerRecords { get; set; }
+        public DbSet<GuestBookingSessionModel> GuestBookingSessions { get; set; }
+        public DbSet<BookingManagementGrantModel> BookingManagementGrants { get; set; }
+        public DbSet<MerchantAccountModel> MerchantAccounts { get; set; }
+        public DbSet<PaymentCustomerModel> PaymentCustomers { get; set; }
+        public DbSet<NotificationOutboxModel> NotificationOutbox { get; set; }
 
         protected override void OnModelCreating(ModelBuilder builder)
         {
@@ -80,6 +96,7 @@ namespace Infrastructure_Layer.Database
             {
                 entity.HasKey(b => b.Id);
                 entity.Ignore(b => b.User);
+                entity.Ignore(b => b.CustomerRecord);
                 entity.Ignore(b => b.Employee);
 
                 // Soft delete: lagra statusen som läsbar sträng ("Active"/"Cancelled").
@@ -88,6 +105,11 @@ namespace Infrastructure_Layer.Database
                     .HasConversion<string>()
                     .HasMaxLength(20)
                     .HasDefaultValue(BookingStatus.Active);
+
+                entity.Property(b => b.Source)
+                    .HasConversion<string>()
+                    .HasMaxLength(20)
+                    .HasDefaultValue(BookingSource.CustomerOnline);
 
                 // Betalningsstatus som läsbar sträng, default None (betala på plats).
                 entity.Property(b => b.PaymentStatus)
@@ -110,6 +132,21 @@ namespace Infrastructure_Layer.Database
                     .WithMany()
                     .HasForeignKey(b => b.UserId)
                     .OnDelete(DeleteBehavior.Restrict);
+
+                entity.HasOne<CustomerRecordModel>()
+                    .WithMany()
+                    .HasForeignKey(b => new { b.TenantId, b.OrganizationId, b.CustomerRecordId })
+                    .HasPrincipalKey(customer => new
+                    {
+                        customer.TenantId,
+                        customer.OrganizationId,
+                        CustomerRecordId = customer.Id
+                    })
+                    .OnDelete(DeleteBehavior.Restrict);
+
+                entity.ToTable(table => table.HasCheckConstraint(
+                    "CK_Bookings_CustomerOwner",
+                    "[UserId] IS NOT NULL OR [CustomerRecordId] IS NOT NULL"));
 
                 entity.HasOne<ApplicationUser>()
                     .WithMany()
@@ -167,6 +204,14 @@ namespace Infrastructure_Layer.Database
                     .OnDelete(DeleteBehavior.Cascade);
                 entity.HasIndex(w => new { w.EmployeeId, w.Date }).IsUnique();
             });
+
+            builder.ConfigureSaasFoundation();
+            builder.ConfigureEmployeeServiceEligibility();
+            builder.ConfigureEmployeeAbsence();
+            builder.ConfigureAuditEvents();
+            builder.ConfigureGuestBooking();
+            builder.ConfigureMerchantAccounts();
+            builder.ConfigureNotificationOutbox();
 
             base.OnModelCreating(builder);
         }

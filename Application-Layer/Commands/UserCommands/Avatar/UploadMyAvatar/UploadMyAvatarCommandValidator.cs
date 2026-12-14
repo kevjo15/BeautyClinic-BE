@@ -18,6 +18,10 @@ namespace Application_Layer.Commands.UserCommands.Avatar.UploadMyAvatar
 
             RuleFor(x => x.File.Content)
                 .MustBeValidImageSize();
+
+            RuleFor(x => x.File)
+                .MustHaveValidImageSignature()
+                .When(x => x.File is { Content.Length: > 0 });
         }
     }
 }

@@ -1,4 +1,5 @@
 using Application_Layer.Commands.NotificationCommands.CreateNotification;
+using Application_Layer.Common;
 using Application_Layer.Interfaces;
 using Domain_Layer.Common;
 using Domain_Layer.Models;
@@ -13,17 +14,22 @@ namespace Application_Layer.Commands.BookingCommands.SendDueBookingReminders
         private readonly IBookingRepository _bookingRepository;
         private readonly IMediator _mediator;
         private readonly INotificationService _notificationService;
+        private readonly INotificationOutboxRepository _outbox;
+        private readonly INotificationRepository _notifications;
         private readonly ILogger<SendDueBookingRemindersCommandHandler> _logger;
 
         public SendDueBookingRemindersCommandHandler(
             IBookingRepository bookingRepository,
             IMediator mediator,
             INotificationService notificationService,
-            ILogger<SendDueBookingRemindersCommandHandler> logger)
+            INotificationOutboxRepository outbox,
+            ILogger<SendDueBookingRemindersCommandHandler> logger, INotificationRepository notifications)
         {
             _bookingRepository = bookingRepository;
             _mediator = mediator;
             _notificationService = notificationService;
+            _outbox = outbox;
+            _notifications = notifications;
             _logger = logger;
         }
 
@@ -37,6 +43,14 @@ namespace Application_Layer.Commands.BookingCommands.SendDueBookingReminders
             var sent = 0;
             foreach (var booking in dueBookings)
             {
+                // Påminnelser går via kontots notiskanal. Bokningar som ägs av en
+                // organisationsägd kundpost (reception, gäst) har ingen sådan kanal
+                // och filtreras redan bort i frågan — detta gör invarianten explicit.
+                if (string.IsNullOrWhiteSpace(booking.UserId))
+                {
+                    continue;
+                }
+
                 // Per bokning: ett fel får inte stoppa övriga påminnelser. Vid krasch
                 // mellan utskick och markering skickas påminnelsen om vid nästa tick —
                 // en dubblett är mindre illa än en missad påminnelse (en instans i drift).
@@ -47,32 +61,12 @@ namespace Application_Layer.Commands.BookingCommands.SendDueBookingReminders
                     var message = $"Påminnelse: din bokning för {serviceName} " +
                                   $"({booking.StartTime:yyyy-MM-dd HH:mm}) närmar sig. Välkommen!";
 
-                    // Skicka den flyktiga notisen (SignalR/e-post/SMS) först. Kastar
-                    // den försvinner inget — ReminderSentAt förblir null och nästa
-                    // tick försöker om, UTAN att en dubblett-notis redan hunnit sparas.
-                    await _notificationService.SendBookingNotificationAsync(
-                        booking.UserId,
-                        title,
-                        message,
-                        NotificationType.BookingReminder,
-                        booking.Id);
-
-                    // Persistera bell-notisen och markera bokningen som påmind.
-                    // En krasch mellan dessa två kan ge en dubblett vid nästa tick
-                    // — accepterat (dubblett hellre än missad påminnelse).
-                    var notificationCmd = new CreateNotificationCommand
-                    {
-                        Title = title,
-                        Message = message,
-                        UserId = booking.UserId,
-                        Type = NotificationType.BookingReminder,
-                        BookingId = booking.Id,
-                    };
-                    await _mediator.Send(notificationCmd, cancellationToken);
-
-                    booking.ReminderSentAt = now;
-                    await _bookingRepository.UpdateAsync(booking);
+                    CriticalNotificationQueue.Stage(_notifications, _outbox, booking, title, message,
+                        NotificationType.BookingReminder, DateTime.UtcNow);
+                    if (!await _bookingRepository.MarkReminderSentAsync(booking.Id, now, booking.StartTime)) continue;
                     sent++;
+                    await _notificationService.SendBookingNotificationAsync(booking.UserId, title, message,
+                        NotificationType.BookingReminder, booking.Id, NotificationDeliveryScope.FromBooking(booking));
                 }
                 catch (Exception ex)
                 {
@@ -83,7 +77,7 @@ namespace Application_Layer.Commands.BookingCommands.SendDueBookingReminders
 
             if (sent > 0)
             {
-                _logger.LogInformation("Sent {Count} booking reminder(s)", sent);
+                _logger.LogInformation("Queued {Count} durable booking reminder(s)", sent);
             }
 
             return OperationResult<int>.Success(sent);

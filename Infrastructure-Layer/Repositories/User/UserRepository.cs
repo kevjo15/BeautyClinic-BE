@@ -1,3 +1,5 @@
+using Infrastructure_Layer.Database;
+using Microsoft.EntityFrameworkCore;
 ﻿using Application_Layer.Interfaces;
 using Domain_Layer.Common;
 using Domain_Layer.Models;
@@ -10,11 +12,13 @@ namespace Infrastructure_Layer.Repositories.User
     {
         private readonly UserManager<ApplicationUser> _userManager;
         private readonly SignInManager<ApplicationUser> _signInManager;
+        private readonly ElsaBeautyDbContext _context;
 
-        public UserRepository(UserManager<ApplicationUser> userManager, SignInManager<ApplicationUser> signInManager)
+        public UserRepository(UserManager<ApplicationUser> userManager, SignInManager<ApplicationUser> signInManager, ElsaBeautyDbContext context)
         {
             _userManager = userManager;
             _signInManager = signInManager;
+            _context = context;
         }
 
         public async Task<bool> CheckPasswordAsync(UserModel user, string password)
@@ -85,8 +89,22 @@ namespace Infrastructure_Layer.Repositories.User
             }
 
             var token = await _userManager.GeneratePasswordResetTokenAsync(identityUser);
-            var result = await _userManager.ResetPasswordAsync(identityUser, token, newPassword);
+            var result = await ResetPasswordAndRevokeSessionsAsync(identityUser, token, newPassword);
             return ToOperationResult(result);
+        }
+
+        private async Task<IdentityResult> ResetPasswordAndRevokeSessionsAsync(
+            ApplicationUser user, string token, string password)
+        {
+            await using var transaction = await _context.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+            var result = await _userManager.ResetPasswordAsync(user, token, password);
+            if (!result.Succeeded) return result;
+            await _context.UserRefreshTokens.Where(item => item.UserId == user.Id && item.RevokedAt == null)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.RevokedAt, DateTime.UtcNow)
+                    .SetProperty(item => item.RevokedReason, "Password changed"));
+            await transaction.CommitAsync();
+            return result;
         }
 
         public async Task<string?> GeneratePasswordResetTokenAsync(string email)
@@ -108,7 +126,7 @@ namespace Infrastructure_Layer.Repositories.User
                 return OperationResult.Failure(invalidLinkMessage);
             }
 
-            var result = await _userManager.ResetPasswordAsync(identityUser, token, newPassword);
+            var result = await ResetPasswordAndRevokeSessionsAsync(identityUser, token, newPassword);
             if (result.Succeeded)
             {
                 return OperationResult.Success();

@@ -19,7 +19,7 @@ namespace API_Layer.Controllers
         }
 
         [HttpGet("{employeeId}")]
-        [AllowAnonymous]
+        [Authorize(Roles = "Admin,Employee")]
         public async Task<ActionResult<List<EmployeeScheduleDTO>>> GetSchedule(string employeeId)
         {
             var query = new GetEmployeeScheduleQuery(employeeId);

@@ -2,25 +2,38 @@ using Application_Layer.Queries.MessagesQueries.GetMessagesForConversation;
 using Application_Layer.DTOs;
 using Application_Layer.Interfaces;
 using Application_Layer.Mapping;
+using Domain_Layer.Common;
 using MediatR;
 
 namespace Application_Layer.Queries.MessagesQueries.GetMessagesForConversation
 {
-    public class GetMessagesForConversationQueryHandler : IRequestHandler<GetMessagesForConversationQuery, List<MessageDTO>>
+    public class GetMessagesForConversationQueryHandler : IRequestHandler<GetMessagesForConversationQuery, OperationResult<List<MessageDTO>>>
     {
-        private readonly IConversationRepository _conversationRepository;
+        private readonly IConversationAccessService _conversationAccessService;
         private readonly IApplicationMapper _mapper;
 
-        public GetMessagesForConversationQueryHandler(IConversationRepository conversationRepository, IApplicationMapper mapper)
+        public GetMessagesForConversationQueryHandler(IConversationAccessService conversationAccessService, IApplicationMapper mapper)
         {
-            _conversationRepository = conversationRepository;
+            _conversationAccessService = conversationAccessService;
             _mapper = mapper;
         }
 
-        public async Task<List<MessageDTO>> Handle(GetMessagesForConversationQuery request, CancellationToken cancellationToken)
+        public async Task<OperationResult<List<MessageDTO>>> Handle(GetMessagesForConversationQuery request, CancellationToken cancellationToken)
         {
-            var messages = await _conversationRepository.GetMessagesAsync(request.ConversationId);
-            return _mapper.ToMessageDtoList(messages);
+            var conversation = await _conversationAccessService.GetForUserAsync(
+                request.ConversationId,
+                request.UserId,
+                request.CanViewAll);
+
+            if (conversation == null)
+            {
+                return OperationResult<List<MessageDTO>>.Failure(
+                    "Conversation not found",
+                    OperationFailureType.NotFound);
+            }
+
+            return OperationResult<List<MessageDTO>>.Success(
+                _mapper.ToMessageDtoList(conversation.Messages));
         }
     }
 }

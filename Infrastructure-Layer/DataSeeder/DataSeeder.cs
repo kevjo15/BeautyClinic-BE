@@ -1,7 +1,10 @@
 using Domain_Layer.Models;
+using Domain_Layer.Models.SaaS;
 using Infrastructure_Layer.Database;
 using Infrastructure_Layer.Identity;
+using Infrastructure_Layer.Tenancy;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
 
 namespace Infrastructure_Layer.DataSeeder
 {
@@ -10,16 +13,30 @@ namespace Infrastructure_Layer.DataSeeder
         private readonly RoleManager<IdentityRole> _roleManager;
         private readonly UserManager<ApplicationUser> _userManager;
         private readonly ElsaBeautyDbContext _context;
+        private readonly DeploymentProvisioner _provisioner;
 
-        public DataSeeder(RoleManager<IdentityRole> roleManager, UserManager<ApplicationUser> userManager, ElsaBeautyDbContext context)
+        /// <summary>
+        /// ADR 0023: driftsättningens klinik, upplöst en gång per körning. Seedern
+        /// får aldrig skriva mot en inkompilerad identitet — då hamnar demodata och
+        /// administratörens medlemskap hos en klinik som inte finns i en ny
+        /// driftsättning.
+        /// </summary>
+        private ProvisionedScope _scope = null!;
+
+        public DataSeeder(
+            RoleManager<IdentityRole> roleManager,
+            UserManager<ApplicationUser> userManager,
+            ElsaBeautyDbContext context,
+            DeploymentProvisioner provisioner)
         {
             _roleManager = roleManager;
             _userManager = userManager;
             _context = context;
+            _provisioner = provisioner;
         }
 
-        // ImageUrl lagras som "<container>/<blobNamn>" — aldrig som färdig URL.
-        // SAS-läslänkar genereras vid varje läsning (se ServiceImageUrlResolver).
+        // Nya seedbilder använder blob-referenser. Befintliga publika bild-URL:er
+        // är kompatibilitetsdata som tillhör kliniken och får inte skrivas över.
         private static readonly Dictionary<Guid, string> ServiceImageBlobPaths = new()
         {
             [Guid.Parse("78BD2011-7143-4344-A909-03D533B1E99E")] = "images/services/c51afadc-460c-4901-8292-1f98c58cb355.png",
@@ -33,6 +50,8 @@ namespace Infrastructure_Layer.DataSeeder
 
         public async Task SeedAsync()
         {
+            _scope = await _provisioner.EnsureProvisionedAsync();
+
             var roles = new[] { "Admin", "Customer", "Employee" };
             foreach (var role in roles)
             {
@@ -42,88 +61,13 @@ namespace Infrastructure_Layer.DataSeeder
                 }
             }
 
-            var adminEmail = "admin@elsabeauty.se";
-            if (await _userManager.FindByEmailAsync(adminEmail) == null)
+            // Global Identity roles also belong to invited staff. Only a fresh
+            // installation may provision demo users and their initial access.
+            if (!await _context.Users.AnyAsync() && !await _context.Categories.AnyAsync()
+                && !await _context.Services.AnyAsync())
             {
-                var adminUser = new ApplicationUser
-                {
-                    UserName = adminEmail,
-                    Email = adminEmail,
-                    FirstName = "Elsa",
-                    LastName = "Admin",
-                    PhoneNumber = "0701234567",
-                    EmailConfirmed = true
-                };
-                var result = await _userManager.CreateAsync(adminUser, "Password123!");
-
-                if (result.Succeeded)
-                {
-                    await _userManager.AddToRoleAsync(adminUser, "Admin");
-                }
-            }
-
-            var employeeEmail = "employee@elsabeauty.se";
-            if (await _userManager.FindByEmailAsync(employeeEmail) == null)
-            {
-                var employeeUser = new ApplicationUser
-                {
-                    UserName = employeeEmail,
-                    Email = employeeEmail,
-                    FirstName = "Emma",
-                    LastName = "Andersson",
-                    PhoneNumber = "0709876543",
-                    EmailConfirmed = true
-                };
-                var result = await _userManager.CreateAsync(employeeUser, "Password123!");
-
-                if (result.Succeeded)
-                {
-                    await _userManager.AddToRoleAsync(employeeUser, "Employee");
-                }
-            }
-
-            var customerEmail = "customer@elsabeauty.se";
-            if (await _userManager.FindByEmailAsync(customerEmail) == null)
-            {
-                var customerUser = new ApplicationUser
-                {
-                    UserName = customerEmail,
-                    Email = customerEmail,
-                    FirstName = "Karin",
-                    LastName = "Karlsson",
-                    PhoneNumber = "0705555555",
-                    EmailConfirmed = true
-                };
-                var result = await _userManager.CreateAsync(customerUser, "Password123!");
-
-                if (result.Succeeded)
-                {
-                    await _userManager.AddToRoleAsync(customerUser, "Customer");
-                }
-            }
-
-            if (!_context.EmployeeSchedules.Any())
-            {
-                var employee = await _userManager.FindByEmailAsync(employeeEmail);
-                if (employee != null)
-                {
-                    var weekdays = new[] { DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday, DayOfWeek.Thursday, DayOfWeek.Friday };
-                    var schedules = weekdays.Select(day => new EmployeeScheduleModel
-                    {
-                        Id = Guid.NewGuid(),
-                        EmployeeId = employee.Id,
-                        DayOfWeek = day,
-                        StartTime = new TimeSpan(9, 0, 0),
-                        EndTime = new TimeSpan(17, 0, 0)
-                    }).ToList();
-
-                    _context.EmployeeSchedules.AddRange(schedules);
-                    await _context.SaveChangesAsync();
-                }
-            }
-
-            if (!_context.Categories.Any())
-            {
+                await using var transaction = await _context.Database.BeginTransactionAsync();
+                var demoStaff = await CreateDemoUsersAsync();
                 var categories = new List<CategoryModel>
                 {
                     new CategoryModel { Id = Guid.NewGuid(), Name = "Fillers" },
@@ -131,6 +75,15 @@ namespace Infrastructure_Layer.DataSeeder
                     new CategoryModel { Id = Guid.NewGuid(), Name = "Microneedling" },
                     new CategoryModel { Id = Guid.NewGuid(), Name = "Laser Treatments" },
                 };
+
+                // ADR 0023: kliniken sätts uttryckligen. Tidigare fylldes den i av
+                // ett defaultvärde i databasen, vilket dolde att seedern aldrig
+                // angav vem raderna tillhörde.
+                foreach (var category in categories)
+                {
+                    category.TenantId = _scope.TenantId;
+                    category.OrganizationId = _scope.OrganizationId;
+                }
 
                 _context.Categories.AddRange(categories);
                 await _context.SaveChangesAsync();
@@ -204,6 +157,9 @@ namespace Infrastructure_Layer.DataSeeder
 
                 foreach (var service in services)
                 {
+                    service.TenantId = _scope.TenantId;
+                    service.OrganizationId = _scope.OrganizationId;
+
                     if (ServiceImageBlobPaths.TryGetValue(service.Id, out var blobPath))
                     {
                         service.ImageUrl = blobPath;
@@ -211,27 +167,157 @@ namespace Infrastructure_Layer.DataSeeder
                 }
 
                 _context.Services.AddRange(services);
+                foreach (var employeeId in demoStaff)
+                {
+                    foreach (var service in services)
+                    {
+                        _context.EmployeeServiceEligibilities.Add(new EmployeeServiceEligibilityModel
+                        {
+                            Id = Guid.NewGuid(),
+                            TenantId = _scope.TenantId,
+                            OrganizationId = _scope.OrganizationId,
+                            LocationId = _scope.LocationId,
+                            EmployeeId = employeeId,
+                            ServiceId = service.Id,
+                            IsActive = true,
+                            CreatedAt = DateTime.UtcNow
+                        });
+                    }
+                }
                 await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
             }
 
             await NormalizeLegacyImageUrlsAsync();
         }
 
+        private async Task<string[]> CreateDemoUsersAsync()
+        {
+            var adminEmail = "admin@elsabeauty.se";
+            var adminUser = new ApplicationUser
+            {
+                UserName = adminEmail,
+                Email = adminEmail,
+                FirstName = "Elsa",
+                LastName = "Admin",
+                PhoneNumber = "0701234567",
+                EmailConfirmed = true
+            };
+            await CreateDemoUserAsync(adminUser, "Admin");
+
+            var employeeEmail = "employee@elsabeauty.se";
+            var employeeUser = new ApplicationUser
+            {
+                UserName = employeeEmail,
+                Email = employeeEmail,
+                FirstName = "Emma",
+                LastName = "Andersson",
+                PhoneNumber = "0709876543",
+                EmailConfirmed = true
+            };
+            await CreateDemoUserAsync(employeeUser, "Employee");
+
+            var customerEmail = "customer@elsabeauty.se";
+            var customerUser = new ApplicationUser
+            {
+                UserName = customerEmail,
+                Email = customerEmail,
+                FirstName = "Karin",
+                LastName = "Karlsson",
+                PhoneNumber = "0705555555",
+                EmailConfirmed = true
+            };
+            await CreateDemoUserAsync(customerUser, "Customer");
+
+            AddDemoMemberships(adminUser.Id, isOwner: true);
+            AddDemoMemberships(employeeUser.Id, isOwner: false);
+            if (!await _context.EmployeeSchedules.AnyAsync())
+            {
+                var weekdays = new[] { DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday, DayOfWeek.Thursday, DayOfWeek.Friday };
+                var schedules = weekdays.Select(day => new EmployeeScheduleModel
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = _scope.TenantId,
+                    OrganizationId = _scope.OrganizationId,
+                    LocationId = _scope.LocationId,
+                    EmployeeId = employeeUser.Id,
+                    DayOfWeek = day,
+                    StartTime = new TimeSpan(9, 0, 0),
+                    EndTime = new TimeSpan(17, 0, 0)
+                }).ToList();
+
+                _context.EmployeeSchedules.AddRange(schedules);
+            }
+
+            return [adminUser.Id, employeeUser.Id];
+        }
+
+        private async Task CreateDemoUserAsync(ApplicationUser user, string role)
+        {
+            var created = await _userManager.CreateAsync(user, "Password123!");
+            if (!created.Succeeded || !(await _userManager.AddToRoleAsync(user, role)).Succeeded)
+                throw new InvalidOperationException("Could not provision the initial demo account.");
+        }
+
+        private void AddDemoMemberships(string userId, bool isOwner)
+        {
+            var createdAt = DateTime.UtcNow;
+            if (isOwner)
+            {
+                _context.TenantMemberships.Add(new TenantMembershipModel
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = _scope.TenantId,
+                    UserId = userId,
+                    Role = TenantMembershipRole.Owner,
+                    IsActive = true,
+                    CreatedAt = createdAt
+                });
+                _context.OrganizationMemberships.Add(new OrganizationMembershipModel
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = _scope.TenantId,
+                    OrganizationId = _scope.OrganizationId,
+                    UserId = userId,
+                    Role = OrganizationMembershipRole.Administrator,
+                    IsActive = true,
+                    CreatedAt = createdAt
+                });
+            }
+
+            _context.LocationMemberships.Add(new LocationMembershipModel
+            {
+                Id = Guid.NewGuid(),
+                TenantId = _scope.TenantId,
+                OrganizationId = _scope.OrganizationId,
+                LocationId = _scope.LocationId,
+                UserId = userId,
+                Role = LocationMembershipRole.Employee,
+                IsActive = true,
+                CreatedAt = createdAt
+            });
+        }
+
         /// <summary>
-        /// Äldre databaser kan ha fulla URL:er lagrade i ImageUrl (t.ex. Azurite-adresser
-        /// från en tidigare seeder). Skriv om kända rader till blob-paths så att
-        /// SAS-generering vid läsning fungerar. Idempotent — no-op när inget matchar.
+        /// Rätta endast den tidigare lokala seederns exakta Azurite-adresser.
+        /// En känd tjänsts identitet ger aldrig rätt att ersätta klinikens egen
+        /// bild: externa URL:er, andra objekt och okända referenser bevaras ordagrant.
         /// </summary>
         private async Task NormalizeLegacyImageUrlsAsync()
         {
-            var legacyServices = _context.Services
-                .Where(s => s.ImageUrl.StartsWith("http"))
-                .ToList();
+            var seedIds = ServiceImageBlobPaths.Keys.ToArray();
+            var legacyServices = await _context.Services
+                .Where(service =>
+                    service.TenantId == _scope.TenantId &&
+                    service.OrganizationId == _scope.OrganizationId &&
+                    seedIds.Contains(service.Id))
+                .ToListAsync();
 
             var changed = false;
             foreach (var service in legacyServices)
             {
-                if (ServiceImageBlobPaths.TryGetValue(service.Id, out var blobPath))
+                if (ServiceImageBlobPaths.TryGetValue(service.Id, out var blobPath) &&
+                    IsHistoricalAzuriteSeedUrl(service.ImageUrl, blobPath))
                 {
                     service.ImageUrl = blobPath;
                     changed = true;
@@ -243,5 +329,17 @@ namespace Infrastructure_Layer.DataSeeder
                 await _context.SaveChangesAsync();
             }
         }
+
+        private static bool IsHistoricalAzuriteSeedUrl(string reference, string expectedBlobPath) =>
+            Uri.TryCreate(reference, UriKind.Absolute, out var uri) &&
+            uri.IsWellFormedOriginalString() &&
+            uri.Scheme == Uri.UriSchemeHttp &&
+            uri.Host == "127.0.0.1" &&
+            uri.Port == 10000 &&
+            string.IsNullOrEmpty(uri.UserInfo) &&
+            string.IsNullOrEmpty(uri.Fragment) &&
+            string.Equals(uri.AbsolutePath, $"/devstoreaccount1/{expectedBlobPath}", StringComparison.Ordinal) &&
+            (string.Equals(reference, $"http://127.0.0.1:10000/devstoreaccount1/{expectedBlobPath}", StringComparison.Ordinal) ||
+             reference.StartsWith($"http://127.0.0.1:10000/devstoreaccount1/{expectedBlobPath}?", StringComparison.Ordinal));
     }
 }

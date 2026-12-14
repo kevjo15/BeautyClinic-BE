@@ -1,3 +1,4 @@
+using Application_Layer.Common;
 using Application_Layer.Interfaces;
 using Domain_Layer.Common;
 using Domain_Layer.Models;
@@ -14,24 +15,42 @@ namespace Infrastructure_Layer.Repositories.Service
     public class ServiceRepository : IServiceRepository
     {
         private readonly ElsaBeautyDbContext _context;
+        private readonly IBusinessScopeAccessor _scopeAccessor;
 
-        public ServiceRepository(ElsaBeautyDbContext context)
+        public ServiceRepository(
+            ElsaBeautyDbContext context,
+            IBusinessScopeAccessor scopeAccessor)
         {
             _context = context;
+            _scopeAccessor = scopeAccessor;
         }
 
         public async Task<IEnumerable<ServiceModel>> GetAllServicesAsync()
         {
-            return await _context.Services.ToListAsync();
+            var scope = _scopeAccessor.Current;
+            return await ScopedServices(scope).ToListAsync();
         }
 
         public async Task<ServiceModel?> GetServiceByIdAsync(Guid serviceId)
         {
-            return await _context.Services.FindAsync(serviceId);
+            var scope = _scopeAccessor.Current;
+            return await ScopedServices(scope)
+                .SingleOrDefaultAsync(service => service.Id == serviceId);
         }
 
         public async Task<OperationResult<ServiceModel>> AddServiceAsync(ServiceModel service)
         {
+            var scope = _scopeAccessor.Current;
+            var categoryValidation = await ValidateCategoryAsync(service.CategoryId, scope);
+            if (!categoryValidation.Successful)
+            {
+                return OperationResult<ServiceModel>.Failure(
+                    categoryValidation.Error ?? "Category not found.",
+                    categoryValidation.FailureType ?? OperationFailureType.NotFound);
+            }
+
+            service.TenantId = scope.TenantId;
+            service.OrganizationId = scope.OrganizationId;
             _context.Services.Add(service);
             await _context.SaveChangesAsync();
             return OperationResult<ServiceModel>.Success(service);
@@ -39,20 +58,39 @@ namespace Infrastructure_Layer.Repositories.Service
 
         public async Task<OperationResult<ServiceModel>> UpdateServiceAsync(ServiceModel service)
         {
-            var existingService = await _context.Services.FindAsync(service.Id);
+            var scope = _scopeAccessor.Current;
+            var existingService = await ScopedServices(scope)
+                .SingleOrDefaultAsync(existing => existing.Id == service.Id);
             if (existingService == null)
             {
-                return OperationResult<ServiceModel>.Failure("Service not found.");
+                return OperationResult<ServiceModel>.Failure(
+                    "Service not found.",
+                    OperationFailureType.NotFound);
             }
 
-            _context.Services.Update(service);
+            var categoryValidation = await ValidateCategoryAsync(service.CategoryId, scope);
+            if (!categoryValidation.Successful)
+            {
+                return OperationResult<ServiceModel>.Failure(
+                    categoryValidation.Error ?? "Category not found.",
+                    categoryValidation.FailureType ?? OperationFailureType.NotFound);
+            }
+
+            existingService.Name = service.Name;
+            existingService.Description = service.Description;
+            existingService.Duration = service.Duration;
+            existingService.Price = service.Price;
+            existingService.ImageUrl = service.ImageUrl;
+            existingService.CategoryId = service.CategoryId;
             await _context.SaveChangesAsync();
-            return OperationResult<ServiceModel>.Success(service);
+            return OperationResult<ServiceModel>.Success(existingService);
         }
 
         public async Task<OperationResult> DeleteServiceAsync(Guid id)
         {
-            var service = await _context.Services.FindAsync(id);
+            var scope = _scopeAccessor.Current;
+            var service = await ScopedServices(scope)
+                .SingleOrDefaultAsync(existing => existing.Id == id);
             if (service == null)
             {
                 return OperationResult.Failure("Service not found.", OperationFailureType.NotFound);
@@ -89,23 +127,69 @@ namespace Infrastructure_Layer.Repositories.Service
 
         public async Task<IEnumerable<ServiceModel>> GetServicesByCategoryAsync(Guid categoryId)
         {
-            return await _context.Services.Where(s => s.CategoryId == categoryId).ToListAsync();
+            var scope = _scopeAccessor.Current;
+            var categoryExists = await _context.Categories.AnyAsync(category =>
+                category.Id == categoryId &&
+                category.TenantId == scope.TenantId &&
+                category.OrganizationId == scope.OrganizationId);
+            if (!categoryExists)
+            {
+                return [];
+            }
+
+            return await ScopedServices(scope)
+                .Where(service => service.CategoryId == categoryId)
+                .ToListAsync();
         }
 
         public async Task<IReadOnlyList<ServiceModel>> GetAllAsync(CancellationToken ct)
         {
-            return await _context.Services.AsNoTracking().ToListAsync(ct);
+            var scope = _scopeAccessor.Current;
+            return await ScopedServices(scope).AsNoTracking().ToListAsync(ct);
         }
 
         public async Task<ServiceModel?> GetByIdAsync(Guid id, CancellationToken ct)
         {
-            return await _context.Services.FirstOrDefaultAsync(s => s.Id == id, ct);
+            var scope = _scopeAccessor.Current;
+            return await ScopedServices(scope)
+                .FirstOrDefaultAsync(service => service.Id == id, ct);
         }
 
         public async Task UpdateAsync(ServiceModel service, CancellationToken ct)
         {
-            _context.Services.Update(service);
-            await _context.SaveChangesAsync(ct);
+            var result = await UpdateServiceAsync(service);
+            if (!result.Successful)
+            {
+                throw new KeyNotFoundException(result.Error);
+            }
+        }
+
+        private IQueryable<ServiceModel> ScopedServices(ResolvedBusinessScope scope)
+        {
+            return _context.Services.Where(service =>
+                service.TenantId == scope.TenantId &&
+                service.OrganizationId == scope.OrganizationId);
+        }
+
+        private async Task<OperationResult> ValidateCategoryAsync(
+            Guid? categoryId,
+            ResolvedBusinessScope scope)
+        {
+            if (!categoryId.HasValue)
+            {
+                return OperationResult.Success();
+            }
+
+            var categoryExists = await _context.Categories.AnyAsync(category =>
+                category.Id == categoryId.Value &&
+                category.TenantId == scope.TenantId &&
+                category.OrganizationId == scope.OrganizationId);
+
+            return categoryExists
+                ? OperationResult.Success()
+                : OperationResult.Failure(
+                    "Category not found.",
+                    OperationFailureType.NotFound);
         }
     }
 }

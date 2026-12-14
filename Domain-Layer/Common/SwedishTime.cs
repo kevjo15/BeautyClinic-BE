@@ -10,5 +10,23 @@ namespace Domain_Layer.Common
         private static readonly TimeZoneInfo Zone = TimeZoneInfo.FindSystemTimeZoneById("Europe/Stockholm");
 
         public static DateTime Now => TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, Zone);
+
+        /// <summary>
+        /// Svensk väggtid → UTC. Behövs när en bokningstid ska jämföras med
+        /// UTC-baserade livslängder, t.ex. hanteringslänkens utgång (ADR 0022).
+        /// </summary>
+        public static DateTime ToUtc(DateTime swedishWallTime)
+        {
+            var wallTime = DateTime.SpecifyKind(swedishWallTime, DateTimeKind.Unspecified);
+
+            // Timmen som hoppas över vid sommartidsomställningen finns inte på
+            // väggklockan. Flytta fram den i stället för att kasta.
+            if (Zone.IsInvalidTime(wallTime))
+            {
+                wallTime = wallTime.AddHours(1);
+            }
+
+            return TimeZoneInfo.ConvertTimeToUtc(wallTime, Zone);
+        }
     }
 }

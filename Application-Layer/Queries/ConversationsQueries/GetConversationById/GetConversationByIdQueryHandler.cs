@@ -2,29 +2,35 @@ using Application_Layer.Queries.ConversationsQueries.GetConversationById;
 using Application_Layer.DTOs;
 using Application_Layer.Interfaces;
 using Application_Layer.Mapping;
+using Domain_Layer.Common;
 using MediatR;
 
 namespace Application_Layer.Queries.ConversationsQueries.GetConversationById
 {
-    public class GetConversationByIdQueryHandler : IRequestHandler<GetConversationByIdQuery, ConversationDTO?>
+    public class GetConversationByIdQueryHandler : IRequestHandler<GetConversationByIdQuery, OperationResult<ConversationDTO>>
     {
-        private readonly IConversationRepository _conversationRepository;
+        private readonly IConversationAccessService _conversationAccessService;
         private readonly IApplicationMapper _mapper;
 
-        public GetConversationByIdQueryHandler(IConversationRepository conversationRepository, IApplicationMapper mapper)
+        public GetConversationByIdQueryHandler(IConversationAccessService conversationAccessService, IApplicationMapper mapper)
         {
-            _conversationRepository = conversationRepository;
+            _conversationAccessService = conversationAccessService;
             _mapper = mapper;
         }
 
-        public async Task<ConversationDTO?> Handle(GetConversationByIdQuery request, CancellationToken cancellationToken)
+        public async Task<OperationResult<ConversationDTO>> Handle(GetConversationByIdQuery request, CancellationToken cancellationToken)
         {
-            var conversation = await _conversationRepository.GetByIdAsync(request.ConversationId);
+            var conversation = await _conversationAccessService.GetForUserAsync(
+                request.ConversationId,
+                request.UserId,
+                request.CanViewAll);
 
             if (conversation == null)
-                return null;
+                return OperationResult<ConversationDTO>.Failure(
+                    "Conversation not found",
+                    OperationFailureType.NotFound);
 
-            return _mapper.ToConversationDto(conversation);
+            return OperationResult<ConversationDTO>.Success(_mapper.ToConversationDto(conversation));
         }
     }
 }

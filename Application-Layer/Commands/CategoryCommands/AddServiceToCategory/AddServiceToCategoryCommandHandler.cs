@@ -8,15 +8,21 @@ namespace Application_Layer.Commands.CategoryCommands.AddServiceToCategory
     {
         private readonly IServiceRepository _serviceRepository;
         private readonly ICategoryRepository _categoryRepository;
+        private readonly ICatalogAuthorizationService _authorization;
 
-        public AddServiceToCategoryCommandHandler(IServiceRepository serviceRepository, ICategoryRepository categoryRepository)
+        public AddServiceToCategoryCommandHandler(
+            IServiceRepository serviceRepository,
+            ICategoryRepository categoryRepository,
+            ICatalogAuthorizationService authorization)
         {
             _serviceRepository = serviceRepository;
             _categoryRepository = categoryRepository;
+            _authorization = authorization;
         }
 
         public async Task<OperationResult> Handle(AddServiceToCategoryCommand request, CancellationToken cancellationToken)
         {
+            _authorization.EnsureCanManageCatalog();
             var category = await _categoryRepository.GetByIdAsync(request.CategoryId);
             if (category == null)
             {

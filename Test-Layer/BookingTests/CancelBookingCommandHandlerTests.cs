@@ -1,10 +1,14 @@
+using Microsoft.Extensions.Logging.Abstractions;
 using Application_Layer.Commands.BookingCommands.CancelBooking;
+using Application_Layer.Common;
 using Application_Layer.DTOs;
 using Application_Layer.Interfaces;
 using Domain_Layer.Common;
 using Domain_Layer.Models;
 using FakeItEasy;
 using MediatR;
+
+using Test_Layer.TestDoubles;
 
 namespace Test_Layer.BookingTests;
 
@@ -16,6 +20,9 @@ public class CancelBookingCommandHandlerTests
     private IMediator _mediator = null!;
     private INotificationService _notificationService = null!;
     private IStripePaymentService _stripe = null!;
+    private IBookingAuthorizationService _authorization = null!;
+    private IAuditEventWriter _audit = null!;
+    private ICustomerRecordRepository _customerRecords = null!;
     private CancelBookingCommandHandler _handler = null!;
 
     [SetUp]
@@ -26,13 +33,20 @@ public class CancelBookingCommandHandlerTests
         _mediator = A.Fake<IMediator>();
         _notificationService = A.Fake<INotificationService>();
         _stripe = A.Fake<IStripePaymentService>();
+        _authorization = A.Fake<IBookingAuthorizationService>();
+        _audit = A.Fake<IAuditEventWriter>();
+        _customerRecords = A.Fake<ICustomerRecordRepository>();
         _handler = new CancelBookingCommandHandler(
-            _bookingRepository, _serviceRepository, _mediator, _notificationService, _stripe);
+            _bookingRepository, _serviceRepository, _mediator, _notificationService, A.Fake<INotificationOutboxRepository>(), NullLogger<CancelBookingCommandHandler>.Instance, _stripe,
+            _authorization, _audit, _customerRecords, MerchantPaymentFakes.Connected(), A.Fake<INotificationRepository>(), Test_Layer.TestDoubles.BookingReviewFakes.MutationLock(), Test_Layer.TestDoubles.ApplicationTransactionFakes.Create());
     }
 
     private static BookingModel FutureBooking(string userId = "user-1") => new()
     {
         Id = Guid.NewGuid(),
+        TenantId = Guid.NewGuid(),
+        OrganizationId = Guid.NewGuid(),
+        LocationId = Guid.NewGuid(),
         UserId = userId,
         ServiceId = Guid.NewGuid(),
         StartTime = SwedishTime.Now.AddDays(1),
@@ -49,7 +63,7 @@ public class CancelBookingCommandHandlerTests
             .Returns(new ServiceModel { Name = "Botox Panna" });
 
         var result = await _handler.Handle(
-            new CancelBookingCommand(booking.Id, booking.UserId, CanManageBooking: false),
+            new CancelBookingCommand(booking.Id, booking.UserId!, CanManageBooking: false),
             CancellationToken.None);
 
         Assert.Multiple(() =>
@@ -72,11 +86,14 @@ public class CancelBookingCommandHandlerTests
             .Returns(new ServiceModel { Name = "Botox Panna" });
 
         await _handler.Handle(
-            new CancelBookingCommand(booking.Id, booking.UserId, false), CancellationToken.None);
+            new CancelBookingCommand(booking.Id, booking.UserId!, false), CancellationToken.None);
 
         A.CallTo(() => _notificationService.SendBookingNotificationAsync(
-            booking.UserId, A<string>._, A<string>._,
-            NotificationType.BookingCancellation, booking.Id))
+            booking.UserId!, A<string>._, A<string>._,
+            NotificationType.BookingCancellation, booking.Id,
+            A<NotificationDeliveryScope>.That.Matches(scope =>
+                scope.TenantId == booking.TenantId &&
+                scope.OrganizationId == booking.OrganizationId)))
             .MustHaveHappenedOnceExactly();
     }
 
@@ -98,7 +115,7 @@ public class CancelBookingCommandHandlerTests
     }
 
     [Test]
-    public async Task Handle_WhenNotOwnerAndCannotManage_ReturnsForbidden()
+    public async Task Handle_WhenNotOwnerAndCannotManage_ReturnsIndistinguishableNotFound()
     {
         var booking = FutureBooking(userId: "owner");
         A.CallTo(() => _bookingRepository.GetByIdAsync(booking.Id)).Returns(booking);
@@ -110,7 +127,7 @@ public class CancelBookingCommandHandlerTests
         Assert.Multiple(() =>
         {
             Assert.That(result.Successful, Is.False);
-            Assert.That(result.FailureType, Is.EqualTo(OperationFailureType.Forbidden));
+            Assert.That(result.FailureType, Is.EqualTo(OperationFailureType.NotFound));
             Assert.That(booking.Status, Is.EqualTo(BookingStatus.Active));
         });
         A.CallTo(() => _bookingRepository.UpdateAsync(A<BookingModel>._)).MustNotHaveHappened();
@@ -124,7 +141,7 @@ public class CancelBookingCommandHandlerTests
         A.CallTo(() => _bookingRepository.GetByIdAsync(booking.Id)).Returns(booking);
 
         var result = await _handler.Handle(
-            new CancelBookingCommand(booking.Id, booking.UserId, false), CancellationToken.None);
+            new CancelBookingCommand(booking.Id, booking.UserId!, false), CancellationToken.None);
 
         Assert.Multiple(() =>
         {
@@ -137,6 +154,9 @@ public class CancelBookingCommandHandlerTests
     private static BookingModel PaidBooking(double hoursUntilStart) => new()
     {
         Id = Guid.NewGuid(),
+        TenantId = Guid.NewGuid(),
+        OrganizationId = Guid.NewGuid(),
+        LocationId = Guid.NewGuid(),
         UserId = "user-1",
         ServiceId = Guid.NewGuid(),
         StartTime = SwedishTime.Now.AddHours(hoursUntilStart),
@@ -153,11 +173,11 @@ public class CancelBookingCommandHandlerTests
         var booking = PaidBooking(hoursUntilStart: 48);
         A.CallTo(() => _stripe.IsConfigured).Returns(true);
         A.CallTo(() => _bookingRepository.GetByIdAsync(booking.Id)).Returns(booking);
-        A.CallTo(() => _stripe.RefundAsync("pi_1", A<long?>._, A<string>._, A<CancellationToken>._))
+        A.CallTo(() => _stripe.RefundAsync(MerchantPaymentFakes.ConnectedAccountId, "pi_1", A<long?>._, A<string>._, A<CancellationToken>._))
             .Returns(new StripeRefundResult(true, null));
 
         var result = await _handler.Handle(
-            new CancelBookingCommand(booking.Id, booking.UserId, false), CancellationToken.None);
+            new CancelBookingCommand(booking.Id, booking.UserId!, false), CancellationToken.None);
 
         Assert.Multiple(() =>
         {
@@ -165,7 +185,7 @@ public class CancelBookingCommandHandlerTests
             Assert.That(booking.PaymentStatus, Is.EqualTo(PaymentStatus.Refunded));
             Assert.That(booking.Status, Is.EqualTo(BookingStatus.Cancelled));
         });
-        A.CallTo(() => _stripe.RefundAsync("pi_1", A<long?>._, A<string>._, A<CancellationToken>._))
+        A.CallTo(() => _stripe.RefundAsync(MerchantPaymentFakes.ConnectedAccountId, "pi_1", A<long?>._, A<string>._, A<CancellationToken>._))
             .MustHaveHappenedOnceExactly();
     }
 
@@ -177,7 +197,7 @@ public class CancelBookingCommandHandlerTests
         A.CallTo(() => _bookingRepository.GetByIdAsync(booking.Id)).Returns(booking);
 
         var result = await _handler.Handle(
-            new CancelBookingCommand(booking.Id, booking.UserId, false), CancellationToken.None);
+            new CancelBookingCommand(booking.Id, booking.UserId!, false), CancellationToken.None);
 
         Assert.Multiple(() =>
         {
@@ -185,7 +205,7 @@ public class CancelBookingCommandHandlerTests
             Assert.That(booking.Status, Is.EqualTo(BookingStatus.Cancelled));
             Assert.That(booking.PaymentStatus, Is.EqualTo(PaymentStatus.PaidInFull), "pengarna behålls som sen-avboknings-avgift");
         });
-        A.CallTo(() => _stripe.RefundAsync(A<string>._, A<long?>._, A<string>._, A<CancellationToken>._))
+        A.CallTo(() => _stripe.RefundAsync(A<string>._, A<string>._, A<long?>._, A<string>._, A<CancellationToken>._))
             .MustNotHaveHappened();
     }
 
@@ -195,11 +215,11 @@ public class CancelBookingCommandHandlerTests
         var booking = PaidBooking(hoursUntilStart: 48);
         A.CallTo(() => _stripe.IsConfigured).Returns(true);
         A.CallTo(() => _bookingRepository.GetByIdAsync(booking.Id)).Returns(booking);
-        A.CallTo(() => _stripe.RefundAsync("pi_1", A<long?>._, A<string>._, A<CancellationToken>._))
+        A.CallTo(() => _stripe.RefundAsync(MerchantPaymentFakes.ConnectedAccountId, "pi_1", A<long?>._, A<string>._, A<CancellationToken>._))
             .Returns(new StripeRefundResult(false, "Stripe nere."));
 
         var result = await _handler.Handle(
-            new CancelBookingCommand(booking.Id, booking.UserId, false), CancellationToken.None);
+            new CancelBookingCommand(booking.Id, booking.UserId!, false), CancellationToken.None);
 
         Assert.Multiple(() =>
         {

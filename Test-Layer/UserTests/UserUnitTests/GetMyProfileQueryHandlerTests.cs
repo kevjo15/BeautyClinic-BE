@@ -31,7 +31,10 @@ public class GetMyProfileQueryHandlerTests
         A.CallTo(() => _userRepository.FindByIdAsync("user-1")).Returns(user);
         A.CallTo(() => _mapper.ToUserProfileDto(user))
             .Returns(new UserProfileDTO { UserId = "user-1" });
-        A.CallTo(() => _imageUrlResolver.ResolveAsync("images/avatars/user-1", A<CancellationToken>._))
+        A.CallTo(() => _imageUrlResolver.ResolveUserAvatarAsync(
+                "user-1",
+                "images/avatars/user-1",
+                A<CancellationToken>._))
             .Returns("https://signed-avatar-url");
 
         var result = await _handler.Handle(new GetMyProfileQuery("user-1"), CancellationToken.None);
@@ -50,7 +53,10 @@ public class GetMyProfileQueryHandlerTests
         var result = await _handler.Handle(new GetMyProfileQuery("user-1"), CancellationToken.None);
 
         Assert.That(result!.AvatarUrl, Is.Null);
-        A.CallTo(() => _imageUrlResolver.ResolveAsync(A<string>._, A<CancellationToken>._))
+        A.CallTo(() => _imageUrlResolver.ResolveUserAvatarAsync(
+                A<string>._,
+                A<string>._,
+                A<CancellationToken>._))
             .MustNotHaveHappened();
     }
 

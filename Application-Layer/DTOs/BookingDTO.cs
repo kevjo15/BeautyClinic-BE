@@ -10,7 +10,11 @@ namespace Application_Layer.DTOs
     public class BookingDTO
     {
         public Guid Id { get; set; }
-        public string UserId { get; set; } = string.Empty;
+        public Guid LocationId { get; set; }
+        public string? LocationName { get; set; }
+        public string? LocationSlug { get; set; }
+        public string? UserId { get; set; }
+        public Guid? CustomerRecordId { get; set; }
         public Guid ServiceId { get; set; }
         public DateTime StartTime { get; set; }
         public DateTime EndTime { get; set; }
@@ -24,6 +28,9 @@ namespace Application_Layer.DTOs
 
         // Livscykel + kort-på-fil-status (för FE-visning)
         public string Status { get; set; } = "Active";
+        public string Source { get; set; } = "CustomerOnline";
+        public string? CustomerEmail { get; set; }
+        public string? CustomerPhoneNumber { get; set; }
         public bool HasSavedCard { get; set; }
         public string? CardBrand { get; set; }
         public string? CardLast4 { get; set; }

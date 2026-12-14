@@ -8,14 +8,20 @@ using System.Text;
 using Microsoft.OpenApi.Models;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using System.Security.Claims;
+using API_Layer.Health;
 using API_Layer.Hubs;
 using API_Layer.Middleware;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using API_Layer.Notifications;
 using API_Layer.Workers;
+using API_Layer.Tenancy;
 using Application_Layer.Interfaces;
 using Microsoft.EntityFrameworkCore;
 using Infrastructure_Layer.Notifications;
+using Infrastructure_Layer.Tenancy;
 using Serilog;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.SignalR;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -35,6 +41,10 @@ builder.Services.AddInfrastructureLayer(builder.Configuration);
 // JWT-inställningar från konfigurationen
 var jwtSettings = builder.Configuration.GetSection("JwtSettings");
 var jwtSecret = jwtSettings["Secret"] ?? throw new InvalidOperationException("JwtSettings:Secret is missing.");
+if (string.IsNullOrWhiteSpace(jwtSettings["RefreshTokenPepper"]))
+{
+    throw new InvalidOperationException("JwtSettings:RefreshTokenPepper must be configured.");
+}
 var key = Encoding.ASCII.GetBytes(jwtSecret);
 
 builder.Services.AddAuthentication(options =>
@@ -71,19 +81,30 @@ var tokenValidationParameters = new TokenValidationParameters
 };
 builder.Services.AddSingleton(tokenValidationParameters);
 
-builder.Services.AddAuthorization();
+builder.Services.AddAuthorization(options =>
+{
+    // Fail closed: endpoints without an explicit [AllowAnonymous] declaration
+    // require an authenticated user even if an [Authorize] attribute is missed.
+    options.FallbackPolicy = new AuthorizationPolicyBuilder()
+        .RequireAuthenticatedUser()
+        .Build();
+});
 
 builder.Services.AddDefaultIdentity<ApplicationUser>(options => options.SignIn.RequireConfirmedAccount = false)
     .AddRoles<IdentityRole>()
     .AddEntityFrameworkStores<ElsaBeautyDbContext>()
     .AddDefaultTokenProviders();
 
-builder.Services.AddRateLimiting();
+builder.Services.AddRateLimiting(builder.Configuration);
 
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSingleton<BusinessScopeSelectionCookie>();
 
-builder.Services.AddSignalR().AddJsonProtocol(options =>
+builder.Services.AddSignalR(options =>
+{
+    options.AddFilter<BusinessScopeHubFilter>();
+}).AddJsonProtocol(options =>
 {
     options.PayloadSerializerOptions.PropertyNamingPolicy = null;
 });
@@ -118,10 +139,22 @@ builder.Services.AddCors(options =>
 });
 
 builder.Services.AddApplicationInsightsTelemetry();
-builder.Services.AddScoped<INotificationService, SignalRNotificationService>();
+builder.Services.AddHealthChecks()
+    .AddCheck<DatabaseHealthCheck>("database", tags: ["ready"]);
+builder.Services.AddScoped<BookingRequestDispatcher>();
+builder.Services.AddScoped<IBusinessScopeDispatcher>(services => services.GetRequiredService<BookingRequestDispatcher>());
+builder.Services.AddScoped<SignalRNotificationService>();
+builder.Services.AddSingleton<QueuedNotificationService>();
+builder.Services.AddSingleton<INotificationService>(services =>
+    services.GetRequiredService<QueuedNotificationService>());
+builder.Services.AddSingleton<IBusinessScopeExecutionScopeFactory, BusinessScopeExecutionScopeFactory>();
+builder.Services.AddSingleton<BookingReminderRunCoordinator>();
 
 // Bakgrundsjobb: bokningspåminnelser (se Reminders-sektionen i konfigurationen)
 builder.Services.AddHostedService<BookingReminderWorker>();
+builder.Services.AddHostedService<NotificationDeliveryWorker>();
+builder.Services.AddHostedService<NotificationOutboxWorker>();
+builder.Services.AddHostedService<AuditRetentionWorker>();
 
 // SignalR skickar JWT som query-parameter vid websocket-anslutning
 builder.Services.Configure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme, options =>
@@ -183,7 +216,15 @@ var app = builder.Build();
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<ElsaBeautyDbContext>();
-    db.Database.Migrate();
+    await DatabaseMigrationSafety.EnsureKnownHistoryAsync(db);
+    await db.Database.MigrateAsync();
+
+    // ADR 0023: driftsättningen tillhör exakt en klinik. Den skapas här om den
+    // saknas, så en ny klinik kommer upp genom konfiguration i stället för genom
+    // en kodändring. Körningen är idempotent och rör aldrig befintliga rader.
+    await scope.ServiceProvider
+        .GetRequiredService<DeploymentProvisioner>()
+        .EnsureProvisionedAsync();
 }
 
 // Seed data
@@ -211,10 +252,29 @@ app.UseCors("AllowFrontend");
 
 app.UseAuthentication();
 
+app.UseBusinessScope();
+
 app.UseAuthorization();
 
 app.MapControllers();
-app.MapHub<ChatHub>("/chatHub").RequireCors("SignalRPolicy");
-app.MapHub<NotificationHub>("/notificationHub").RequireCors("SignalRPolicy");
+app.MapHub<ChatHub>("/chatHub", options => options.CloseOnAuthenticationExpiration = true)
+    .RequireCors("SignalRPolicy");
+app.MapHub<NotificationHub>("/notificationHub", options => options.CloseOnAuthenticationExpiration = true)
+    .RequireCors("SignalRPolicy");
+
+// Liveness: processen svarar — inga externa beroenden (Predicate filtrerar bort allt).
+// Readiness: databasen nåbar. Anonyma med avsikt (probes har inga credentials);
+// de passerar inte BusinessScopeMiddleware och rör ingen affärsdata.
+app.MapHealthChecks("/healthz", new HealthCheckOptions { Predicate = _ => false })
+    .AllowAnonymous();
+app.MapHealthChecks("/ready", new HealthCheckOptions
+{
+    Predicate = check => check.Tags.Contains("ready")
+}).AllowAnonymous();
 
 app.Run();
+
+// Exposes the minimal-host entry point to WebApplicationFactory without changing runtime behavior.
+public partial class Program
+{
+}

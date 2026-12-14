@@ -8,29 +8,35 @@ namespace Application_Layer.Commands.ConversationCommands.MarkConversationAsRead
         : IRequestHandler<MarkConversationAsReadCommand, OperationResult<List<MarkedMessageResult>>>
     {
         private readonly IConversationRepository _conversationRepository;
+        private readonly IConversationAccessService _conversationAccessService;
 
-        public MarkConversationAsReadCommandHandler(IConversationRepository conversationRepository)
+        public MarkConversationAsReadCommandHandler(
+            IConversationRepository conversationRepository,
+            IConversationAccessService conversationAccessService)
         {
             _conversationRepository = conversationRepository;
+            _conversationAccessService = conversationAccessService;
         }
 
         public async Task<OperationResult<List<MarkedMessageResult>>> Handle(
             MarkConversationAsReadCommand request,
             CancellationToken cancellationToken)
         {
-            var conversation = await _conversationRepository.GetByIdAsync(request.ConversationId);
+            var conversation = await _conversationAccessService.GetForUserAsync(
+                request.ConversationId,
+                request.UserId);
+
             if (conversation == null)
                 return OperationResult<List<MarkedMessageResult>>.Failure("Conversation not found", Domain_Layer.Common.OperationFailureType.NotFound);
 
-            if (!conversation.ParticipantIds.Any(id => id.ToString() == request.UserId))
-                return OperationResult<List<MarkedMessageResult>>.Failure("User is not a participant", Domain_Layer.Common.OperationFailureType.Forbidden);
+            var userId = Guid.Parse(request.UserId);
 
             var now = DateTime.UtcNow;
             var marked = new List<MarkedMessageResult>();
 
             foreach (var msg in conversation.Messages)
             {
-                if (msg.SenderId.ToString() != request.UserId && msg.ReadAt == null)
+                if (msg.SenderId != userId && msg.ReadAt == null)
                 {
                     msg.ReadAt = now;
                     marked.Add(new MarkedMessageResult { MessageId = msg.Id, ReadAt = now });

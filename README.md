@@ -21,7 +21,7 @@ The frontend lives in a separate repository ([ElsaBeauty-FE](https://github.com/
 - **Structured logging** with Serilog + automatic HTTP request logging, plus **Application Insights** telemetry
 - **Real-time** chat and notifications via SignalR
 - **Azure Blob Storage** for images, with short-lived SAS URLs and in-memory URL caching
-- **132 unit/integration tests** across handlers, validators, and pipeline behaviors
+- **Automated tests** across handlers, validators, controllers, real SQL migrations, security boundaries, Azure Blob contracts and transport behaviors
 
 ---
 
@@ -145,7 +145,7 @@ Production-grade JWT auth with secure refresh-token rotation.
 
 - SHA256-hashed refresh tokens with a server-side pepper (`JwtSettings:RefreshTokenPepper`)
 - HttpOnly + Secure cookies (XSS protection)
-- Rate limiting on login and refresh
+- Per-caller rate limits on login, password recovery and guest booking
 - Reuse detection invalidates the entire token family
 
 ---
@@ -164,8 +164,8 @@ Production-grade JWT auth with secure refresh-token rotation.
 
 Service images and homepage assets live in Azure Blob Storage (Azurite locally).
 
-- **One container** (`images` by default) with virtual folders for grouping: `images/services/<guid>.png`, `images/homepage/Elsa2.png`.
-- The database stores blob *paths*, not URLs. The backend issues **short-lived SAS URLs** on read.
+- Set `Storage:ServiceImagesContainer` to a private container for new uploads. Keep public treatment photos separate and disable anonymous container listing.
+- The backend verifies ownership before issuing a short-lived, read-only SAS for a stored blob path. Existing public image URLs are preserved.
 - SAS URLs are cached in `IMemoryCache` for half the SAS lifetime, so repeat requests don't hammer Azure.
 - `IFileService` is the abstraction. `AzureBlobFileService` is the production implementation. `NullFileService` is registered when no storage connection is configured (useful for tests / minimal local runs).
 
@@ -174,7 +174,7 @@ Configuration keys:
 ```json
 "Storage": {
   "ConnectionString": "UseDevelopmentStorage=true",
-  "ServiceImagesContainer": "images",
+  "ServiceImagesContainer": "private-media",
   "SasExpiryMinutes": 60
 }
 ```
@@ -194,7 +194,7 @@ Auth uses the access token via the `access_token` query parameter (browsers can'
 
 ## Testing
 
-- 132 tests across handlers, validators, and pipeline behaviors
+- The full suite covers SQL Server migrations, Azure Blob contracts and authenticated HTTP/SignalR flows. Set `ELSA_INTEGRATION_SQL` to a disposable local SQL Server connection that can create and drop test databases, and `ELSA_AZURITE_STORAGE` to `UseDevelopmentStorage=true` with Azurite running. Without these settings some tests are skipped.
 - NUnit + FakeItEasy for mocking
 - Tests live next to the feature they cover under `Test-Layer/<Feature>Tests/`
 
@@ -221,7 +221,9 @@ cp API-Layer/appsettings.example.json API-Layer/appsettings.Development.json
 
 Edit `appsettings.Development.json`:
 
-- `ConnectionStrings:DefaultConnection` — SQL Server connection string
+- `ConnectionStrings:DefaultConnection` — connection string for a **fresh local SQL Server database**
+- `Deployment:TenantSlug` and `Deployment:OrganizationSlug` — match the frontend configuration. Use `elsa-beauty` for both in the local demo.
+- `GuestBooking:SecretPepper` — independent random secret for guest verification codes and management links
 - `JwtSettings:Secret` — minimum 32 characters
 - `JwtSettings:RefreshTokenPepper` — secure random string
 - `Storage:ConnectionString` — `UseDevelopmentStorage=true` for Azurite
@@ -229,7 +231,7 @@ Edit `appsettings.Development.json`:
 - `Stripe:*` — optional. Set `SecretKey`/`WebhookSecret` to enable payments; without them the app falls back to a null payment service and bookings are made without a card
 - `GoogleAuth:ClientId` — optional. Enables server-side verification of Google sign-ins
 
-> Payments and Google sign-in are **feature-gated**: absent configuration disables the feature cleanly rather than breaking startup.
+Clear example values for unused providers, including `CommunicationServices:ConnectionString`, `Stripe:SecretKey` and `GoogleAuth:ClientId`. Guest verification emails require a configured sender and `Notifications:AppBaseUrl`. Online payments require an enabled Stripe Connect account for the clinic.
 
 ### 2. Start dependencies
 
@@ -251,7 +253,9 @@ docker run -d --name dev-azurite -p 10000:10000 \
 dotnet run --project API-Layer
 ```
 
-The app applies migrations and seeds initial data on startup. Swagger UI is available at `/swagger` in development.
+On startup the app checks migration history, applies known migrations, provisions the configured clinic and seeds initial data. Swagger UI is available at `/swagger` in development.
+
+> **Before merging into `Development`**, coordinate the database transition and frontend release. A push triggers Azure deployment. Startup stops if the database contains migration IDs outside this branch’s baseline. Preserve the existing database and validate a data-preserving transition on a fresh copy. Never clear migration history to bypass this check.
 
 ### 4. Verify
 
@@ -270,6 +274,8 @@ All endpoints are documented via Swagger when running locally. High-level groupi
 |-------|--------|
 | Auth | `/api/auth/{register,login,google,refresh,logout}`, email confirmation + password reset |
 | Current user | `/api/me` (full profile), `/api/me/profile`, `/api/me/password`, `DELETE /api/me` (GDPR) |
+| Clinic | `/api/me/business-context`, `/api/me/business-context/locations`, `/api/admin/organization` |
+| Guest booking | `/api/public/booking-sessions`, `/api/public/bookings/manage` |
 | Users (admin) | `/api/users/employees` |
 | Services | `/api/services` (image URLs SAS-signed on read), `/api/services/{id}/image` |
 | Categories | `/api/categories`, `/api/categories/with-services` |

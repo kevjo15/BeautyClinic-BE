@@ -1,4 +1,5 @@
 using System.Net;
+using Application_Layer.Common;
 using Application_Layer.DTOs;
 using Application_Layer.Interfaces;
 using API_Layer.Hubs;
@@ -40,7 +41,8 @@ namespace API_Layer.Notifications
             string title,
             string message,
             NotificationType type,
-            Guid bookingId)
+            Guid bookingId,
+            NotificationDeliveryScope deliveryScope)
         {
             if (string.IsNullOrWhiteSpace(userId))
             {
@@ -61,7 +63,8 @@ namespace API_Layer.Notifications
 
             try
             {
-                await _hubContext.Clients.Group(userId).ReceiveNotification(notificationDto);
+                var groupName = BusinessScopeSignalRGroupNames.User(deliveryScope, userId);
+                await _hubContext.Clients.Group(groupName).ReceiveNotification(notificationDto);
             }
             catch (Exception ex)
             {
@@ -76,6 +79,8 @@ namespace API_Layer.Notifications
                 return;
             }
 
+            var failed = false;
+            var attempted = false;
             UserModel? user = null;
             try
             {
@@ -83,11 +88,15 @@ namespace API_Layer.Notifications
             }
             catch (Exception ex)
             {
+                failed = true;
                 _logger.LogWarning(ex, "Failed to load user for notifications {UserId}", userId);
             }
 
+            if (user?.IsDeleted == true) return;
+
             if (enableEmail && !string.IsNullOrWhiteSpace(user?.Email))
             {
+                attempted = true;
                 var brandName = _configuration["Notifications:BrandName"];
                 var logoUrl = _configuration["Notifications:BrandLogoUrl"];
                 var supportEmail = _configuration["Notifications:SupportEmail"];
@@ -107,12 +116,14 @@ namespace API_Layer.Notifications
                 }
                 catch (Exception ex)
                 {
+                    failed = true;
                     _logger.LogWarning(ex, "Email notification failed for user {UserId}", userId);
                 }
             }
 
             if (enableSms && !string.IsNullOrWhiteSpace(user?.PhoneNumber))
             {
+                attempted = true;
                 var smsMessage = $"{title}: {message}";
                 try
                 {
@@ -120,9 +131,12 @@ namespace API_Layer.Notifications
                 }
                 catch (Exception ex)
                 {
+                    failed = true;
                     _logger.LogWarning(ex, "SMS notification failed for user {UserId}", userId);
                 }
             }
+            if (failed || !attempted)
+                throw new InvalidOperationException("Configured notification delivery did not complete.");
         }
     }
 }

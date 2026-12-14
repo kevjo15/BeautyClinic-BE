@@ -31,7 +31,6 @@ namespace Application_Layer.Mapping
         // Users
         UserModel ToUserModel(RegisterUserDTO dto);
         UserProfileDTO ToUserProfileDto(UserModel user);
-        GetUserByIdResponseDTO ToUserByIdResponseDto(UserModel user);
         UserNameDTO ToUserNameDto(UserModel user);
         UpdateUserProfileDTO ToUpdateUserProfileDto(UserModel user);
         void UpdateUserModel(UpdateUserProfileDTO dto, UserModel target);

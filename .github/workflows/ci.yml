@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [Development, main]
   pull_request:
@@ -10,6 +11,25 @@ jobs:
   build-and-test:
     name: Build & Test
     runs-on: ubuntu-latest
+
+    services:
+      sql-server:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: Y
+          MSSQL_SA_PASSWORD: "ElsaBeauty_CI_2026!"
+        ports:
+          - 1433:1433
+      azurite:
+        image: mcr.microsoft.com/azure-storage/azurite
+        ports:
+          - 10000:10000
+
+    env:
+      # Ephemeral CI-only credentials for the job-local SQL Server container.
+      ELSA_INTEGRATION_SQL: "Server=localhost,1433;Database=master;User Id=sa;Password=ElsaBeauty_CI_2026!;Encrypt=False;TrustServerCertificate=True"
+      # Well-known public Azurite dev account (not a secret) for blob adapter contract tests.
+      ELSA_AZURITE_STORAGE: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;"
 
     steps:
       - uses: actions/checkout@v4

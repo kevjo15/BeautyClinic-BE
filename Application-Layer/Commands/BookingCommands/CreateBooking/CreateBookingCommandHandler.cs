@@ -1,10 +1,14 @@
+using System.Globalization;
 using MediatR;
 using Application_Layer.Mapping;
 using Application_Layer.Common;
 using Domain_Layer.Common;
 using Domain_Layer.Models;
+using Domain_Layer.Models.SaaS;
+using Application_Layer.DTOs;
 using Application_Layer.Interfaces;
 using Application_Layer.Commands.NotificationCommands.CreateNotification;
+using Microsoft.Extensions.Logging;
 
 namespace Application_Layer.Commands.BookingCommands.CreateBooking
 {
@@ -19,6 +23,15 @@ namespace Application_Layer.Commands.BookingCommands.CreateBooking
         private readonly IConversationRepository _conversationRepository;
         private readonly IUserRepository _userRepository;
         private readonly IStripePaymentService _stripePaymentService;
+        private readonly ILocationStaffRepository _locationStaffRepository;
+        private readonly IEmployeeServiceEligibilityRepository _eligibilityRepository;
+        private readonly IWorkingTimeService _workingTime;
+        private readonly IAuditEventWriter _audit;
+        private readonly IMerchantPaymentContext _merchant;
+        private readonly IApplicationTransactionManager _transactions;
+        private readonly ILogger<CreateBookingCommandHandler> _logger;
+        private readonly IBusinessScopeAccessor _scope;
+        private readonly IPaymentCustomerRepository _paymentCustomers;
 
         public CreateBookingCommandHandler(
             IBookingRepository bookingRepository,
@@ -28,7 +41,16 @@ namespace Application_Layer.Commands.BookingCommands.CreateBooking
             INotificationService notificationService,
             IConversationRepository conversationRepository,
             IUserRepository userRepository,
-            IStripePaymentService stripePaymentService
+            IStripePaymentService stripePaymentService,
+            ILocationStaffRepository locationStaffRepository,
+            IEmployeeServiceEligibilityRepository eligibilityRepository,
+            IWorkingTimeService workingTime,
+            IAuditEventWriter audit,
+            IApplicationTransactionManager transactions,
+            ILogger<CreateBookingCommandHandler> logger,
+            IMerchantPaymentContext merchant,
+            IBusinessScopeAccessor scope,
+            IPaymentCustomerRepository paymentCustomers
         )
         {
             _bookingRepository = bookingRepository;
@@ -39,17 +61,79 @@ namespace Application_Layer.Commands.BookingCommands.CreateBooking
             _conversationRepository = conversationRepository;
             _userRepository = userRepository;
             _stripePaymentService = stripePaymentService;
+            _locationStaffRepository = locationStaffRepository;
+            _eligibilityRepository = eligibilityRepository;
+            _workingTime = workingTime;
+            _audit = audit;
+            _transactions = transactions;
+            _logger = logger;
+            _merchant = merchant;
+            _scope = scope;
+            _paymentCustomers = paymentCustomers;
         }
 
         public async Task<OperationResult<BookingModel>> Handle(CreateBookingCommand request, CancellationToken cancellationToken)
         {
             try
             {
+                PaymentIntentInfo? verifiedPayment = null;
+                string? paymentAccount = null;
+                if (!string.IsNullOrWhiteSpace(request.Booking.PaymentIntentId))
+                {
+                    var existing = await _bookingRepository.GetByPaymentIntentInOrganizationAsync(request.Booking.PaymentIntentId);
+                    if (existing is not null)
+                        return existing.UserId == request.Booking.UserId
+                            ? OperationResult<BookingModel>.Success(existing)
+                            : OperationResult<BookingModel>.Failure("Betalningen kan inte användas.", OperationFailureType.Forbidden);
+                    var account = await _merchant.RequireConnectedAccountAsync();
+                    if (!account.Successful)
+                        return OperationResult<BookingModel>.Failure(account.Error!, OperationFailureType.ExternalDependency);
+                    paymentAccount = account.Data!;
+                    verifiedPayment = await _stripePaymentService.GetPaymentIntentAsync(
+                        paymentAccount, request.Booking.PaymentIntentId, cancellationToken);
+                    if (verifiedPayment is null || verifiedPayment.Status != "succeeded")
+                        return OperationResult<BookingModel>.Failure("Betalningen kunde inte verifieras.", OperationFailureType.ExternalDependency);
+                    if (verifiedPayment.Refunded)
+                        return OperationResult<BookingModel>.Failure("Betalningen är redan återbetald.");
+                    if (!PaymentMatches(request.Booking, verifiedPayment.Metadata))
+                        return OperationResult<BookingModel>.Failure("Betalningen kan inte användas för den här bokningen.", OperationFailureType.Forbidden);
+                }
+
                 // 1) Hämta tjänsten
                 var service = await _serviceRepository.GetServiceByIdAsync(request.Booking.ServiceId);
                 if (service == null)
                 {
-                    return OperationResult<BookingModel>.Failure("Service not found.");
+                    return await RejectAsync(request.Booking, verifiedPayment, paymentAccount,
+                        "service_unavailable", "Behandlingen kunde inte hittas.", OperationFailureType.NotFound, cancellationToken);
+                }
+
+                if (service.Duration <= TimeSpan.Zero)
+                    return await RejectAsync(request.Booking, verifiedPayment, paymentAccount,
+                        "duration_unavailable", "Behandlingen går inte att boka just nu.", OperationFailureType.Validation, cancellationToken);
+                var canonicalEnd = request.Booking.StartTime.Add(service.Duration);
+                if (verifiedPayment is not null && request.Booking.EndTime != canonicalEnd)
+                    return await RejectAsync(request.Booking, verifiedPayment, paymentAccount,
+                        "duration_changed", "Behandlingens längd har ändrats.", OperationFailureType.Validation, cancellationToken);
+                request.Booking.EndTime = canonicalEnd;
+
+                var employeeId = request.Booking.EmployeeId;
+                if (!string.IsNullOrWhiteSpace(employeeId) &&
+                    (!await _locationStaffRepository.IsActiveEmployeeAsync(employeeId) ||
+                     // ADR 0012: eligibility-saknad är oskiljbar från okänd anställd.
+                     !await _eligibilityRepository.IsEligibleAsync(employeeId, service.Id)))
+                {
+                    return await RejectAsync(request.Booking, verifiedPayment, paymentAccount,
+                        "employee_unavailable", "Medarbetaren går inte att boka just nu.", OperationFailureType.NotFound, cancellationToken);
+                }
+
+                // ADR 0013: tiden måste ligga inom en arbetsdag utan frånvaro —
+                // samma definition som availability bygger sina slots på.
+                if (!string.IsNullOrWhiteSpace(employeeId) &&
+                    !await _workingTime.IsWithinWorkingTimeAsync(
+                        employeeId, request.Booking.StartTime, request.Booking.EndTime))
+                {
+                    return await RejectAsync(request.Booking, verifiedPayment, paymentAccount,
+                        "working_time_changed", "Den valda tiden är inte längre tillgänglig. Välj en annan tid.", OperationFailureType.Validation, cancellationToken);
                 }
 
                 // Betalning: när Stripe är konfigurerat krävs antingen en online-betalning
@@ -68,57 +152,48 @@ namespace Application_Layer.Commands.BookingCommands.CreateBooking
                 var booking = _mapper.ToBookingModel(request.Booking);
                 booking.Id = Guid.NewGuid();
 
-                if (!string.IsNullOrWhiteSpace(paymentIntentId))
+                booking.EndTime = canonicalEnd;
+                if (verifiedPayment is not null)
                 {
-                    // Samma betalning får inte användas till flera bokningar (t.ex. om
-                    // Klarna-returflödet råkar köras om efter att bokningen redan skapats).
-                    if (await _bookingRepository.ExistsByPaymentIntentIdAsync(paymentIntentId))
-                    {
-                        return OperationResult<BookingModel>.Failure(
-                            "Betalningen är redan kopplad till en bokning.", OperationFailureType.Conflict);
-                    }
-
-                    // Onlinebetalning: verifiera serverside att den faktiskt gått igenom och
-                    // att beloppet matchar (klienten får aldrig bestämma beloppet).
-                    var info = await _stripePaymentService.GetPaymentIntentAsync(paymentIntentId, cancellationToken);
-                    if (info == null || info.Status != "succeeded")
-                    {
-                        return OperationResult<BookingModel>.Failure("Betalningen kunde inte verifieras.");
-                    }
-                    if (info.Refunded)
-                    {
-                        // T.ex. en konflikt-återbetald betalning vars webhook levereras om.
-                        return OperationResult<BookingModel>.Failure("Betalningen är återbetald och kan inte användas.");
-                    }
-
-                    var expectedKr = service.Price;
-                    if (info.AmountReceivedMinorUnit != PaymentAmounts.ToMinorUnit(expectedKr))
-                    {
-                        // Priset hann ändras mellan betalning och bokning → behåll aldrig
-                        // pengar utan bokning; återbetala automatiskt.
-                        var mismatchRefund = await _stripePaymentService.RefundAsync(
-                            paymentIntentId, amountMinorUnit: null,
-                            idempotencyKey: $"amount-mismatch-refund-{paymentIntentId}", cancellationToken);
-                        return OperationResult<BookingModel>.Failure(mismatchRefund.Succeeded
-                            ? "Betalt belopp stämmer inte med behandlingens pris. Din betalning återbetalas automatiskt."
-                            : "Betalt belopp stämmer inte med behandlingens pris och återbetalningen kunde inte genomföras — kontakta kliniken.");
-                    }
-
+                    if (verifiedPayment.AmountReceivedMinorUnit != PaymentAmounts.ToMinorUnit(service.Price))
+                        return await RejectAsync(request.Booking, verifiedPayment, paymentAccount,
+                            "amount_mismatch", "Betalt belopp stämmer inte med behandlingens pris.", OperationFailureType.Validation, cancellationToken);
                     booking.StripePaymentIntentId = paymentIntentId;
-                    booking.AmountPaid = expectedKr;
+                    booking.AmountPaid = service.Price;
                     booking.PaymentStatus = PaymentStatus.PaidInFull;
                 }
                 else if (!string.IsNullOrWhiteSpace(paymentMethodId))
                 {
-                    // Betala på plats: koppla det sparade kortet (no-show debiteras detta).
-                    booking.StripePaymentMethodId = paymentMethodId;
-                    var card = await _stripePaymentService.GetCardDetailsAsync(paymentMethodId, cancellationToken);
-                    booking.CardBrand = card?.Brand;
-                    booking.CardLast4 = card?.Last4;
+                    var account = await _merchant.RequireConnectedAccountAsync();
+                    if (!account.Successful)
+                        return OperationResult<BookingModel>.Failure(account.Error!, account.FailureType!.Value);
+                    var customer = await _paymentCustomers.GetForUserAsync(request.Booking.UserId);
+                    var setup = string.IsNullOrWhiteSpace(request.Booking.SetupIntentId) ? null :
+                        await _stripePaymentService.GetSetupIntentAsync(account.Data!, request.Booking.SetupIntentId, cancellationToken);
+                    if (customer is null || setup is null || setup.Status != "succeeded" ||
+                        setup.CustomerId != customer.StripeCustomerId || setup.PaymentMethodId != paymentMethodId || setup.Card is null)
+                        return OperationResult<BookingModel>.Failure("Kortet kunde inte verifieras. Spara kortet igen innan du bokar.");
+                    booking.StripePaymentMethodId = setup.PaymentMethodId;
+                    booking.CardBrand = setup.Card.Brand;
+                    booking.CardLast4 = setup.Card.Last4;
                 }
                 // Assign employee only if provided; chat activates first when employee exists
-                var employeeId = request.Booking.EmployeeId;
                 booking.EmployeeId = employeeId;
+
+                // ADR 0015: conversation, booking och mandatory audit måste vinna eller
+                // rullas tillbaka tillsammans. Serializable behåller slot-race-skyddet.
+                await using var transaction = await _transactions.BeginAsync(
+                    ApplicationTransactionIsolation.Serializable, cancellationToken);
+
+                if (!string.IsNullOrWhiteSpace(employeeId) &&
+                    (!await _locationStaffRepository.IsActiveEmployeeAsync(employeeId) ||
+                     !await _eligibilityRepository.IsEligibleAsync(employeeId, service.Id) ||
+                     !await _workingTime.IsWithinWorkingTimeAsync(employeeId, booking.StartTime, booking.EndTime)))
+                {
+                    await transaction.RollbackAsync(cancellationToken);
+                    return await RejectAsync(request.Booking, verifiedPayment, paymentAccount,
+                        "working_time_changed", "Den valda tiden är inte längre tillgänglig.", OperationFailureType.Conflict, cancellationToken);
+                }
 
                 // Create conversation only when an employee is assigned
                 if (!string.IsNullOrWhiteSpace(employeeId))
@@ -144,72 +219,130 @@ namespace Application_Layer.Commands.BookingCommands.CreateBooking
                     booking.ConversationId = conversation.Id;
                 }
 
+                // Staged direkt före insert → auditraden följer med i samma
+                // SaveChanges/transaktion som bokningen (obligatorisk-atomisk, ADR 0011).
+                _audit.StageMandatory(new AuditEventDraft(
+                    AuditActions.BookingCreated,
+                    AuditTargetTypes.Booking,
+                    booking.Id.ToString(),
+                    AuditOutcome.Success,
+                    AuditMetadata.Creation(
+                        booking.PaymentStatus == PaymentStatus.PaidInFull,
+                        booking.StripePaymentIntentId),
+                    IncludeLocation: true));
                 var added = await _bookingRepository.TryAddIfNoConflictAsync(booking);
                 if (!added)
                 {
-                    // Kunden har redan betalat online men tiden hann tas (t.ex. under en
-                    // Klarna-redirect) → återbetala automatiskt så inga pengar fastnar.
-                    if (booking.PaymentStatus == PaymentStatus.PaidInFull
-                        && !string.IsNullOrWhiteSpace(booking.StripePaymentIntentId))
-                    {
-                        // Race-skydd: om returflödet och webhooken tävlade om SAMMA betalning
-                        // har vinnaren redan skapat bokningen — då är detta ingen konflikt
-                        // att återbetala (det hade gett kunden både bokning och pengar).
-                        if (await _bookingRepository.ExistsByPaymentIntentIdAsync(booking.StripePaymentIntentId))
-                        {
-                            return OperationResult<BookingModel>.Failure(
-                                "Betalningen är redan kopplad till en bokning.", OperationFailureType.Conflict);
-                        }
-
-                        var refund = await _stripePaymentService.RefundAsync(
-                            booking.StripePaymentIntentId, amountMinorUnit: null,
-                            idempotencyKey: $"conflict-refund-{booking.StripePaymentIntentId}", cancellationToken);
-                        return OperationResult<BookingModel>.Failure(refund.Succeeded
-                            ? "Den valda tiden är inte längre tillgänglig. Din betalning återbetalas automatiskt."
-                            : "Den valda tiden är inte längre tillgänglig och återbetalningen kunde inte genomföras automatiskt — kontakta kliniken.");
-                    }
-
-                    return OperationResult<BookingModel>.Failure("Den valda tiden är inte längre tillgänglig. Välj en annan tid.");
+                    await transaction.RollbackAsync(cancellationToken);
+                    // Insatsen avbröts — auditraden får inte smitta en senare save.
+                    _audit.DiscardStaged();
+                    return await RejectAsync(request.Booking, verifiedPayment, paymentAccount,
+                        "slot_conflict", "Den valda tiden är inte längre tillgänglig. Välj en annan tid.",
+                        OperationFailureType.Validation, cancellationToken);
                 }
 
-                // 3) Spara notifikation i DB
+                await transaction.CommitAsync(cancellationToken);
+
+                // Notiser är efterföljande side effects. En redan committad bokning får
+                // inte rapporteras som misslyckad och locka kunden att boka en gång till.
                 var title = "Bokningsbekräftelse";
                 var message = $"Din bokning för {service.Name} den {booking.StartTime:yyyy-MM-dd HH:mm} har bekräftats.";
-                var notificationCommand = new CreateNotificationCommand
+                try
                 {
-                    Title = title,
-                    Message = message,
-                    UserId = booking.UserId,
-                    Type = NotificationType.BookingConfirmation,
-                    BookingId = booking.Id
-                };
-                await _mediator.Send(notificationCommand);
+                    var notificationCommand = new CreateNotificationCommand
+                    {
+                        Title = title,
+                        Message = message,
+                        UserId = booking.UserId!,
+                        Type = NotificationType.BookingConfirmation,
+                        BookingId = booking.Id
+                    };
+                    await _mediator.Send(notificationCommand, cancellationToken);
 
-                // 4) Skicka realtidsnotis via INotificationService
-                await _notificationService.SendBookingNotificationAsync(
-                    booking.UserId,
-                    title,
-                    message,
-                    NotificationType.BookingConfirmation,
-                    booking.Id
-                );
+                    await _notificationService.SendBookingNotificationAsync(
+                        booking.UserId!,
+                        title,
+                        message,
+                        NotificationType.BookingConfirmation,
+                        booking.Id,
+                        NotificationDeliveryScope.FromBooking(booking)
+                    );
+                }
+                catch (Exception notificationException)
+                {
+                    _logger.LogError(notificationException,
+                        "Booking {BookingId} committed but confirmation notification failed",
+                        booking.Id);
+                }
 
                 return OperationResult<BookingModel>.Success(booking);
             }
+            catch (Exception ex) when (ex is BusinessScopeUnavailableException or BusinessAccessDeniedException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
+                _logger.LogError(ex, "Booking creation failed");
+                // Städa bort en eventuellt stage:ad auditrad från det avbrutna försöket.
+                _audit.DiscardStaged();
+
                 // Race-förloraren när två avstämningar (retur + webhook) tävlar om samma
                 // betalning stoppas av det unika indexet på StripePaymentIntentId →
                 // svara "redan kopplad" istället för ett generiskt fel. Ingen refund:
                 // pengarna hör till vinnarens bokning.
-                if (!string.IsNullOrWhiteSpace(request.Booking.PaymentIntentId)
-                    && await _bookingRepository.ExistsByPaymentIntentIdAsync(request.Booking.PaymentIntentId))
+                if (!string.IsNullOrWhiteSpace(request.Booking.PaymentIntentId))
                 {
-                    return OperationResult<BookingModel>.Failure(
-                        "Betalningen är redan kopplad till en bokning.", OperationFailureType.Conflict);
+                    var raceWinner = await _bookingRepository.GetByPaymentIntentInOrganizationAsync(
+                        request.Booking.PaymentIntentId);
+                    if (raceWinner != null)
+                    {
+                        return raceWinner.UserId == request.Booking.UserId
+                            ? OperationResult<BookingModel>.Success(raceWinner)
+                            : OperationResult<BookingModel>.Failure(
+                                "Betalningen kan inte användas.", OperationFailureType.Forbidden);
+                    }
                 }
-                return OperationResult<BookingModel>.Failure($"Failed to create booking: {ex.Message}");
+                return OperationResult<BookingModel>.Failure(
+                    "Bokningen kunde inte slutföras. Försök igen med samma betalning eller kontakta kliniken.",
+                    OperationFailureType.ExternalDependency);
             }
+        }
+        private bool PaymentMatches(CreateBookingDTO booking, IReadOnlyDictionary<string, string> metadata)
+        {
+            var scope = _scope.Current;
+            return metadata.TryGetValue("userId", out var user) && user == booking.UserId &&
+                metadata.TryGetValue("serviceId", out var service) && Guid.TryParse(service, out var serviceId) && serviceId == booking.ServiceId &&
+                metadata.TryGetValue("employeeId", out var employee) && employee == booking.EmployeeId &&
+                metadata.TryGetValue("startTime", out var start) && DateTime.TryParse(start, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var startTime) &&
+                DateTime.SpecifyKind(startTime, DateTimeKind.Unspecified) == booking.StartTime &&
+                metadata.TryGetValue("endTime", out var end) && DateTime.TryParse(end, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var endTime) &&
+                DateTime.SpecifyKind(endTime, DateTimeKind.Unspecified) == booking.EndTime &&
+                (!metadata.TryGetValue("locationId", out var location) || Guid.TryParse(location, out var locationId) && locationId == scope.LocationId) &&
+                (!metadata.TryGetValue("tenantId", out var tenant) || tenant == scope.TenantId.ToString()) &&
+                (!metadata.TryGetValue("organizationId", out var organization) || organization == scope.OrganizationId.ToString());
+        }
+
+        private async Task<OperationResult<BookingModel>> RejectAsync(CreateBookingDTO booking,
+            PaymentIntentInfo? verifiedPayment, string? account, string reason, string message,
+            OperationFailureType failureType, CancellationToken cancellationToken)
+        {
+            if (verifiedPayment is null)
+                return OperationResult<BookingModel>.Failure(message, failureType);
+            var existing = await _bookingRepository.GetByPaymentIntentInOrganizationAsync(booking.PaymentIntentId!);
+            if (existing is not null)
+                return existing.UserId == booking.UserId ? OperationResult<BookingModel>.Success(existing) :
+                    OperationResult<BookingModel>.Failure("Betalningen kan inte användas.", OperationFailureType.Forbidden);
+            var key = PaymentIdempotency.Key(account!, $"booking-rejected-{booking.PaymentIntentId}");
+            var refund = await _stripePaymentService.RefundAsync(account!, booking.PaymentIntentId!, null, key, cancellationToken);
+            await _audit.AppendBestEffortAsync(new AuditEventDraft(AuditActions.BookingPaymentAutoRefunded,
+                AuditTargetTypes.PaymentIntent, booking.PaymentIntentId!,
+                refund.Succeeded ? AuditOutcome.Success : AuditOutcome.Failed,
+                AuditMetadata.AutoRefund(reason, $"booking-rejected-{booking.PaymentIntentId}"), IncludeLocation: true), cancellationToken);
+            return OperationResult<BookingModel>.Failure(refund.Succeeded
+                ? message + " Din betalning återbetalas automatiskt."
+                : message + " Återbetalningen kunde inte genomföras. Försök slutföra igen eller kontakta kliniken.",
+                refund.Succeeded ? failureType : OperationFailureType.ExternalDependency);
         }
     }
 }

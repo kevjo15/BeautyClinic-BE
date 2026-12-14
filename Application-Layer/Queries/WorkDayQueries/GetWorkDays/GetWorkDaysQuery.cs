@@ -3,7 +3,7 @@ using MediatR;
 
 namespace Application_Layer.Queries.WorkDayQueries.GetWorkDays;
 
-public class GetWorkDaysQuery : IRequest<List<EmployeeWorkDayDTO>>
+public class GetWorkDaysQuery : IRequest<List<ScheduledWorkDayDTO>>
 {
     public string EmployeeId { get; }
     public DateOnly From { get; }
