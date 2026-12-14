@@ -61,93 +61,13 @@ namespace Infrastructure_Layer.DataSeeder
                 }
             }
 
-            var adminEmail = "admin@elsabeauty.se";
-            if (await _userManager.FindByEmailAsync(adminEmail) == null)
+            // Global Identity roles also belong to invited staff. Only a fresh
+            // installation may provision demo users and their initial access.
+            if (!await _context.Users.AnyAsync() && !await _context.Categories.AnyAsync()
+                && !await _context.Services.AnyAsync())
             {
-                var adminUser = new ApplicationUser
-                {
-                    UserName = adminEmail,
-                    Email = adminEmail,
-                    FirstName = "Elsa",
-                    LastName = "Admin",
-                    PhoneNumber = "0701234567",
-                    EmailConfirmed = true
-                };
-                var result = await _userManager.CreateAsync(adminUser, "Password123!");
-
-                if (result.Succeeded)
-                {
-                    await _userManager.AddToRoleAsync(adminUser, "Admin");
-                }
-            }
-
-            var employeeEmail = "employee@elsabeauty.se";
-            if (await _userManager.FindByEmailAsync(employeeEmail) == null)
-            {
-                var employeeUser = new ApplicationUser
-                {
-                    UserName = employeeEmail,
-                    Email = employeeEmail,
-                    FirstName = "Emma",
-                    LastName = "Andersson",
-                    PhoneNumber = "0709876543",
-                    EmailConfirmed = true
-                };
-                var result = await _userManager.CreateAsync(employeeUser, "Password123!");
-
-                if (result.Succeeded)
-                {
-                    await _userManager.AddToRoleAsync(employeeUser, "Employee");
-                }
-            }
-
-            var customerEmail = "customer@elsabeauty.se";
-            if (await _userManager.FindByEmailAsync(customerEmail) == null)
-            {
-                var customerUser = new ApplicationUser
-                {
-                    UserName = customerEmail,
-                    Email = customerEmail,
-                    FirstName = "Karin",
-                    LastName = "Karlsson",
-                    PhoneNumber = "0705555555",
-                    EmailConfirmed = true
-                };
-                var result = await _userManager.CreateAsync(customerUser, "Password123!");
-
-                if (result.Succeeded)
-                {
-                    await _userManager.AddToRoleAsync(customerUser, "Customer");
-                }
-            }
-
-            if (!_context.EmployeeSchedules.Any())
-            {
-                var employee = await _userManager.FindByEmailAsync(employeeEmail);
-                if (employee != null)
-                {
-                    var weekdays = new[] { DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday, DayOfWeek.Thursday, DayOfWeek.Friday };
-                    var schedules = weekdays.Select(day => new EmployeeScheduleModel
-                    {
-                        Id = Guid.NewGuid(),
-                        TenantId = _scope.TenantId,
-                        OrganizationId = _scope.OrganizationId,
-                        LocationId = _scope.LocationId,
-                        EmployeeId = employee.Id,
-                        DayOfWeek = day,
-                        StartTime = new TimeSpan(9, 0, 0),
-                        EndTime = new TimeSpan(17, 0, 0)
-                    }).ToList();
-
-                    _context.EmployeeSchedules.AddRange(schedules);
-                    await _context.SaveChangesAsync();
-                }
-            }
-
-            await EnsureLegacyMembershipsAsync();
-
-            if (!_context.Categories.Any())
-            {
+                await using var transaction = await _context.Database.BeginTransactionAsync();
+                var demoStaff = await CreateDemoUsersAsync();
                 var categories = new List<CategoryModel>
                 {
                     new CategoryModel { Id = Guid.NewGuid(), Name = "Fillers" },
@@ -247,147 +167,135 @@ namespace Infrastructure_Layer.DataSeeder
                 }
 
                 _context.Services.AddRange(services);
+                foreach (var employeeId in demoStaff)
+                {
+                    foreach (var service in services)
+                    {
+                        _context.EmployeeServiceEligibilities.Add(new EmployeeServiceEligibilityModel
+                        {
+                            Id = Guid.NewGuid(),
+                            TenantId = _scope.TenantId,
+                            OrganizationId = _scope.OrganizationId,
+                            LocationId = _scope.LocationId,
+                            EmployeeId = employeeId,
+                            ServiceId = service.Id,
+                            IsActive = true,
+                            CreatedAt = DateTime.UtcNow
+                        });
+                    }
+                }
                 await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
             }
 
             await NormalizeLegacyImageUrlsAsync();
-            await EnsureLegacyEligibilityAsync();
         }
 
-        /// <summary>
-        /// Idempotent ADR 0012-backfill för färska databaser: varje aktiv Location
-        /// Employee blir bokningsbar för varje Elsa-behandling, så nuvarande
-        /// beteende bevaras exakt. Befintliga databaser täcks av migrationens
-        /// SQL-backfill; denna metod fyller bara luckor.
-        /// </summary>
-        private async Task EnsureLegacyEligibilityAsync()
+        private async Task<string[]> CreateDemoUsersAsync()
         {
-            var employeeIds = await _context.LocationMemberships
-                .Where(membership =>
-                    membership.LocationId == _scope.LocationId &&
-                    membership.Role == LocationMembershipRole.Employee &&
-                    membership.IsActive)
-                .Select(membership => membership.UserId)
-                .ToListAsync();
-            var serviceIds = await _context.Services
-                .Where(service =>
-                    service.TenantId == _scope.TenantId &&
-                    service.OrganizationId == _scope.OrganizationId)
-                .Select(service => service.Id)
-                .ToListAsync();
-            var existing = await _context.EmployeeServiceEligibilities
-                .Where(eligibility => eligibility.LocationId == _scope.LocationId)
-                .Select(eligibility => new { eligibility.EmployeeId, eligibility.ServiceId })
-                .ToListAsync();
-            var existingPairs = existing
-                .Select(pair => (pair.EmployeeId, pair.ServiceId))
-                .ToHashSet();
-
-            var createdAt = DateTime.UtcNow;
-            foreach (var employeeId in employeeIds)
+            var adminEmail = "admin@elsabeauty.se";
+            var adminUser = new ApplicationUser
             {
-                foreach (var serviceId in serviceIds)
-                {
-                    if (existingPairs.Contains((employeeId, serviceId)))
-                    {
-                        continue;
-                    }
+                UserName = adminEmail,
+                Email = adminEmail,
+                FirstName = "Elsa",
+                LastName = "Admin",
+                PhoneNumber = "0701234567",
+                EmailConfirmed = true
+            };
+            await CreateDemoUserAsync(adminUser, "Admin");
 
-                    _context.EmployeeServiceEligibilities.Add(new EmployeeServiceEligibilityModel
-                    {
-                        Id = Guid.NewGuid(),
-                        TenantId = _scope.TenantId,
-                        OrganizationId = _scope.OrganizationId,
-                        LocationId = _scope.LocationId,
-                        EmployeeId = employeeId,
-                        ServiceId = serviceId,
-                        IsActive = true,
-                        CreatedAt = createdAt
-                    });
-                }
-            }
-
-            await _context.SaveChangesAsync();
-        }
-
-        private async Task EnsureLegacyMembershipsAsync()
-        {
-            var createdAt = DateTime.UtcNow;
-            var admins = await _userManager.GetUsersInRoleAsync("Admin");
-
-            foreach (var admin in admins)
+            var employeeEmail = "employee@elsabeauty.se";
+            var employeeUser = new ApplicationUser
             {
-                if (!await _context.TenantMemberships.AnyAsync(membership =>
-                        membership.TenantId == _scope.TenantId && membership.UserId == admin.Id))
-                {
-                    _context.TenantMemberships.Add(new TenantMembershipModel
-                    {
-                        Id = Guid.NewGuid(),
-                        TenantId = _scope.TenantId,
-                        UserId = admin.Id,
-                        Role = TenantMembershipRole.Owner,
-                        IsActive = true,
-                        CreatedAt = createdAt
-                    });
-                }
+                UserName = employeeEmail,
+                Email = employeeEmail,
+                FirstName = "Emma",
+                LastName = "Andersson",
+                PhoneNumber = "0709876543",
+                EmailConfirmed = true
+            };
+            await CreateDemoUserAsync(employeeUser, "Employee");
 
-                if (!await _context.OrganizationMemberships.AnyAsync(membership =>
-                        membership.OrganizationId == _scope.OrganizationId && membership.UserId == admin.Id))
-                {
-                    _context.OrganizationMemberships.Add(new OrganizationMembershipModel
-                    {
-                        Id = Guid.NewGuid(),
-                        TenantId = _scope.TenantId,
-                        OrganizationId = _scope.OrganizationId,
-                        UserId = admin.Id,
-                        Role = OrganizationMembershipRole.Administrator,
-                        IsActive = true,
-                        CreatedAt = createdAt
-                    });
-                }
-
-                if (!await _context.LocationMemberships.AnyAsync(membership =>
-                        membership.LocationId == _scope.LocationId && membership.UserId == admin.Id))
-                {
-                    _context.LocationMemberships.Add(new LocationMembershipModel
-                    {
-                        Id = Guid.NewGuid(),
-                        TenantId = _scope.TenantId,
-                        OrganizationId = _scope.OrganizationId,
-                        LocationId = _scope.LocationId,
-                        UserId = admin.Id,
-                        Role = LocationMembershipRole.Employee,
-                        IsActive = true,
-                        CreatedAt = createdAt
-                    });
-                }
-            }
-
-            await _context.SaveChangesAsync();
-
-            var employees = await _userManager.GetUsersInRoleAsync("Employee");
-            foreach (var employee in employees)
+            var customerEmail = "customer@elsabeauty.se";
+            var customerUser = new ApplicationUser
             {
-                if (await _context.LocationMemberships.AnyAsync(membership =>
-                        membership.LocationId == _scope.LocationId && membership.UserId == employee.Id))
-                {
-                    continue;
-                }
+                UserName = customerEmail,
+                Email = customerEmail,
+                FirstName = "Karin",
+                LastName = "Karlsson",
+                PhoneNumber = "0705555555",
+                EmailConfirmed = true
+            };
+            await CreateDemoUserAsync(customerUser, "Customer");
 
-                _context.LocationMemberships.Add(new LocationMembershipModel
+            AddDemoMemberships(adminUser.Id, isOwner: true);
+            AddDemoMemberships(employeeUser.Id, isOwner: false);
+            if (!await _context.EmployeeSchedules.AnyAsync())
+            {
+                var weekdays = new[] { DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday, DayOfWeek.Thursday, DayOfWeek.Friday };
+                var schedules = weekdays.Select(day => new EmployeeScheduleModel
                 {
                     Id = Guid.NewGuid(),
                     TenantId = _scope.TenantId,
                     OrganizationId = _scope.OrganizationId,
                     LocationId = _scope.LocationId,
-                    UserId = employee.Id,
-                    Role = LocationMembershipRole.Employee,
+                    EmployeeId = employeeUser.Id,
+                    DayOfWeek = day,
+                    StartTime = new TimeSpan(9, 0, 0),
+                    EndTime = new TimeSpan(17, 0, 0)
+                }).ToList();
+
+                _context.EmployeeSchedules.AddRange(schedules);
+            }
+
+            return [adminUser.Id, employeeUser.Id];
+        }
+
+        private async Task CreateDemoUserAsync(ApplicationUser user, string role)
+        {
+            var created = await _userManager.CreateAsync(user, "Password123!");
+            if (!created.Succeeded || !(await _userManager.AddToRoleAsync(user, role)).Succeeded)
+                throw new InvalidOperationException("Could not provision the initial demo account.");
+        }
+
+        private void AddDemoMemberships(string userId, bool isOwner)
+        {
+            var createdAt = DateTime.UtcNow;
+            if (isOwner)
+            {
+                _context.TenantMemberships.Add(new TenantMembershipModel
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = _scope.TenantId,
+                    UserId = userId,
+                    Role = TenantMembershipRole.Owner,
+                    IsActive = true,
+                    CreatedAt = createdAt
+                });
+                _context.OrganizationMemberships.Add(new OrganizationMembershipModel
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = _scope.TenantId,
+                    OrganizationId = _scope.OrganizationId,
+                    UserId = userId,
+                    Role = OrganizationMembershipRole.Administrator,
                     IsActive = true,
                     CreatedAt = createdAt
                 });
             }
 
-            await _context.SaveChangesAsync();
+            _context.LocationMemberships.Add(new LocationMembershipModel
+            {
+                Id = Guid.NewGuid(),
+                TenantId = _scope.TenantId,
+                OrganizationId = _scope.OrganizationId,
+                LocationId = _scope.LocationId,
+                UserId = userId,
+                Role = LocationMembershipRole.Employee,
+                IsActive = true,
+                CreatedAt = createdAt
+            });
         }
 
         /// <summary>
