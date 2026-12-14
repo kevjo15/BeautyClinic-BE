@@ -67,42 +67,30 @@ namespace Infrastructure_Layer.Repositories.RefreshToken
             return true;
         }
 
-        public async Task RevokeAllTokensForUserAsync(string userId, string? revokedByIp = null, string? reason = null)
-        {
-            var activeTokens = await GetActiveTokensByUserIdAsync(userId);
-            var now = DateTime.UtcNow;
-
-            foreach (var token in activeTokens)
-            {
-                token.RevokedAt = now;
-                token.RevokedByIp = revokedByIp;
-                token.RevokedReason = reason ?? "User logout - all tokens revoked";
-            }
-
-            await _context.SaveChangesAsync();
-        }
+        public Task RevokeAllTokensForUserAsync(string userId, string? revokedByIp = null, string? reason = null) =>
+            RevokeSessionsAsync(userId, revokedByIp, reason ?? "User logout - all tokens revoked", includeExpired: false);
 
         public async Task RevokeTokenChainAsync(string tokenHash, string? revokedByIp = null, string? reason = null)
         {
             var token = await GetByTokenHashAsync(tokenHash);
             if (token == null) return;
 
+            await RevokeSessionsAsync(token.UserId, revokedByIp,
+                reason ?? "Token reuse detected - chain invalidated", includeExpired: true);
+        }
+
+        private async Task RevokeSessionsAsync(string userId, string? ipAddress, string reason, bool includeExpired)
+        {
+            // Keep the user's token range locked through this update, even inside
+            // the account-deletion transaction. A concurrent rotation must either
+            // see the revocation or have its successor included in the update.
             var now = DateTime.UtcNow;
-            var userId = token.UserId;
-
-            // Revoke all active tokens for this user (security measure for token reuse)
-            var allUserTokens = await _context.UserRefreshTokens
-                .Where(rt => rt.UserId == userId && rt.RevokedAt == null)
-                .ToListAsync();
-
-            foreach (var t in allUserTokens)
-            {
-                t.RevokedAt = now;
-                t.RevokedByIp = revokedByIp;
-                t.RevokedReason = reason ?? "Token reuse detected - chain invalidated";
-            }
-
-            await _context.SaveChangesAsync();
+            await _context.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE [UserRefreshTokens] WITH (HOLDLOCK)
+                SET [RevokedAt] = {now}, [RevokedByIp] = {ipAddress}, [RevokedReason] = {reason}
+                WHERE [UserId] = {userId} AND [RevokedAt] IS NULL
+                    AND ({includeExpired} = 1 OR [ExpiresAt] > {now})
+                """);
         }
 
         public async Task DeleteExpiredTokensAsync(DateTime olderThan)
